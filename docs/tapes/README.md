@@ -1,6 +1,6 @@
 # Wiki terminal recordings
 
-These twelve VHS tapes record real commands in PowerShell with a shared fixture.
+These thirteen VHS tapes record real commands in PowerShell with a shared fixture.
 The GIFs are recorded on a Windows host and committed next to their tapes.
 
 ## Tools
@@ -116,12 +116,14 @@ bash docs/tapes/prepare.sh wip-config
 vhs docs/tapes/wip-config.tape
 bash docs/tapes/prepare.sh wip-volume
 vhs docs/tapes/wip-volume.tape
+bash docs/tapes/prepare.sh wip-doctor
+vhs docs/tapes/wip-doctor.tape
 ```
 
-Or generate all twelve sequentially, stopping on failure:
+Or generate all thirteen sequentially, stopping on failure:
 
 ```bash
-for slug in getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume; do
+for slug in getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor; do
   bash docs/tapes/prepare.sh "$slug" || break
   vhs "docs/tapes/$slug.tape" || break
 done
@@ -194,6 +196,7 @@ running containers, config shows the effective fixture, and volume ends at `not 
 | wip-ps | wip ps | primary and sidecar status after startup |
 | wip-config | wip config | effective fixture configuration |
 | wip-volume | wip volume | create, status, destroy, status |
+| wip-doctor | wip doctor | fixture diagnostics |
 
 When a command or output changes, edit the corresponding tape in this table.
 Check flags in `src/Wip.Cli/Program.cs` and behavior in

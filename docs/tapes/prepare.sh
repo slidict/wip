@@ -2,7 +2,7 @@
 # Run in a disposable recording directory containing docs/tapes.
 set -euo pipefail
 slug=${1:?Usage: bash docs/tapes/prepare.sh SLUG}
-slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume)
+slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor)
 if [[ $slug == --list ]]; then
   printf '%s\n' "${slugs[@]}"
   exit 0
@@ -50,7 +50,7 @@ printf '%s\n' "$network" > context/payload/take.txt
 case "$slug" in
   getting-started) mv wip.yml starter.yml ;;
   wip-shell|wip-logs|wip-sync|wip-ps) wip up -d ;;
-  wip-init|wip-config|wip-volume)
+  wip-init|wip-config|wip-volume|wip-doctor)
     # These takes need no stack. Remove the source volume created during warmup.
     wslc volume remove wip-tapes-src || true
     ;;
