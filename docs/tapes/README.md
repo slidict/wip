@@ -37,7 +37,7 @@ Download `tapes-<run number>-<run attempt>` from the run's **Artifacts** section
 the generated GIFs and each take's preparation and VHS logs. Check the last
 frame of every take, confirm the output is in English, and scan the whole GIF
 for internal details before committing it. The workflow flags recordings with
-fewer than three distinct frames and keeps the GIF and logs for inspection.
+fewer than three distinct images (counted by frame hash, so a blinking cursor alone does not pass) and keeps the GIF and logs for inspection.
 
 ### Updating the recording tools
 

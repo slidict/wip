@@ -156,13 +156,14 @@ jobs:
             cp "docs/tapes/$slug.gif" "$artifact/gifs/"
 
             frame_log="$artifact/logs/$slug.frames.log"
-            if ! ffmpeg -hide_banner -loglevel error -nostats -progress pipe:1 \
-              -i "docs/tapes/$slug.gif" -vf mpdecimate -fps_mode passthrough \
-              -f null - > "$frame_log" 2>&1; then
+            # Count distinct decoded images, not changes between neighbours: a blinking
+            # cursor (A, B, A, ...) is two images however many frames it lasts.
+            if ! ffmpeg -hide_banner -loglevel error -i "docs/tapes/$slug.gif" \
+              -f framehash -hash md5 - > "$frame_log" 2>&1; then
               failures+=("$slug (frame check)")
               continue
             fi
-            frames=$(awk -F= '$1 == "frame" { count = $2 + 0 } END { print count + 0 }' "$frame_log")
+            frames=$(awk -F', *' '!/^#/ && NF >= 6 { print $NF }' "$frame_log" | sort -u | wc -l)
             if (( frames < 3 )); then
               failures+=("$slug (blank recording)")
             fi
