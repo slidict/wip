@@ -122,12 +122,25 @@ jobs:
         shell: bash
         env:
           SELECTED_TAPES: ${{ steps.selection.outputs.tapes }}
+          TAKE_TIMEOUT_SECONDS: '600'
         run: |
           for tool in wip wslc vhs ttyd ffmpeg; do
             command -v "$tool"
           done
           artifact="$(cygpath -u "$RUNNER_TEMP")/tapes"
           mkdir -p "$artifact/gifs" "$artifact/logs" C:/wip-demo/docs
+
+          # Diagnostics for VHS: its version, and whether ttyd serves its page on this runner.
+          {
+            vhs --version
+            ttyd --version
+            ttyd --port 7681 powershell -NoLogo &
+            ttyd_pid=$!
+            sleep 5
+            curl -sS -o /dev/null -w 'ttyd HTTP status: %{http_code}\n' http://127.0.0.1:7681/ || true
+            kill "$ttyd_pid" 2> /dev/null || true
+            taskkill //F //IM ttyd.exe > /dev/null 2>&1 || true
+          } > "$artifact/logs/tools.log" 2>&1 || true
           cp -R docs/tapes C:/wip-demo/docs/
           cd C:/wip-demo
           touch .wip-tapes-recording
@@ -144,8 +157,19 @@ jobs:
               failures+=("$slug (prepare)")
               continue
             fi
-            if ! vhs "docs/tapes/$slug.tape" > "$vhs_log" 2>&1; then
-              failures+=("$slug (vhs)")
+            # A take that hangs (VHS once waited two hours for its browser) must not use up
+            # the job: stop it, clear what it left running, and go on to the next take.
+            status=0
+            timeout --kill-after=30 "$TAKE_TIMEOUT_SECONDS" \
+              vhs "docs/tapes/$slug.tape" > "$vhs_log" 2>&1 || status=$?
+            if (( status != 0 )); then
+              taskkill //F //T //IM ttyd.exe > /dev/null 2>&1 || true
+              if (( status == 124 || status == 137 )); then
+                printf '\nStopped after %s seconds.\n' "$TAKE_TIMEOUT_SECONDS" >> "$vhs_log"
+                failures+=("$slug (vhs timed out)")
+              else
+                failures+=("$slug (vhs)")
+              fi
               continue
             fi
             if [[ ! -s docs/tapes/$slug.gif ]]; then
