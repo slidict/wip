@@ -137,7 +137,7 @@ jobs:
             ttyd --port 7681 powershell -NoLogo &
             ttyd_pid=$!
             sleep 5
-            curl -sS -o /dev/null -w 'ttyd HTTP status: %{http_code}\n' http://127.0.0.1:7681/ || true
+            curl -sS --max-time 10 -o /dev/null -w 'ttyd HTTP status: %{http_code}\n' http://127.0.0.1:7681/ || true
             kill "$ttyd_pid" 2> /dev/null || true
             taskkill //F //IM ttyd.exe > /dev/null 2>&1 || true
           } > "$artifact/logs/tools.log" 2>&1 || true
