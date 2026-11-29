@@ -127,10 +127,10 @@ jobs:
           # ends can take up to PREPARE + TAKE + 60 seconds more.
           PREPARE_TIMEOUT_SECONDS: '1200'
           TAKE_TIMEOUT_SECONDS: '600'
-          RECORD_BUDGET_SECONDS: '3900'
-          # VHS hung in headless Chrome's startup on this runner, for cmd and PowerShell
-          # alike. Takes run without Chrome's sandbox; the page is VHS's own local ttyd
-          # terminal. tools.log compares a probe with the sandbox on.
+          RECORD_BUDGET_SECONDS: '3600'
+          # Workaround: VHS hung in headless browser startup on this runner, for cmd and
+          # PowerShell alike. Takes run without the browser's sandbox; the page is VHS's
+          # own local ttyd terminal. Remove this once the sandbox probes in tools.log pass.
           VHS_NO_SANDBOX: 'true'
         run: |
           for tool in wip wslc vhs ttyd ffmpeg timeout; do
@@ -161,7 +161,7 @@ jobs:
             taskkill //F //IM ttyd.exe > /dev/null 2>&1 || true
 
             # The browsers VHS may drive. On this runner VHS hung in browser startup with
-            # cmd and PowerShell alike, so the probes compare Chrome's sandbox on and off.
+            # cmd and PowerShell alike, so the probes compare the browser's sandbox on and off.
             for browser in \
               'C:/Program Files/Google/Chrome/Application/chrome.exe' \
               'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'; do
@@ -175,7 +175,7 @@ jobs:
             done
             probe_dir="$(cygpath -u "$RUNNER_TEMP")/vhs-probe"
             mkdir -p "$probe_dir"
-            for probe in cmd:sandbox cmd:no-sandbox powershell:no-sandbox; do
+            for probe in cmd:no-sandbox powershell:no-sandbox cmd:sandbox powershell:sandbox; do
               probe_shell=${probe%%:*}
               probe_name="probe-$probe_shell-${probe#*:}"
               # Same size, font and theme as the real takes; PowerShell also gets their
@@ -199,7 +199,7 @@ jobs:
               fi
               probe_status=0
               (cd "$probe_dir" &&
-                env "${sandbox_env[@]}" timeout --kill-after=10 120 vhs "$probe_name.tape") \
+                env "${sandbox_env[@]}" timeout --kill-after=10 90 vhs "$probe_name.tape") \
                 > "$artifact/logs/$probe_name.log" 2>&1 || probe_status=$?
               stop_take_processes
               probe_frames='no GIF'
@@ -214,7 +214,8 @@ jobs:
               printf '%s: exit %s, %s\n' "$probe_name" "$probe_status" "$probe_frames"
             done
           } > "$artifact/logs/tools.log" 2>&1 || true
-          # The budget starts after the diagnostics, which can take about five minutes.
+          # The budget starts after the diagnostics: four probes of at most 100 seconds
+          # each plus the version and ttyd checks, about eight minutes in the worst case.
           deadline=$(( SECONDS + RECORD_BUDGET_SECONDS ))
           cp -R docs/tapes C:/wip-demo/docs/
           cd C:/wip-demo

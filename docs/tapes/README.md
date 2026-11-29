@@ -42,11 +42,12 @@ fewer than three distinct images (counted by frame hash, so a blinking cursor al
 
 A hung step fails its take instead of the whole job: preparation stops after
 20 minutes and VHS after 10 (`prepare timed out`, `vhs timed out` in the job
-summary), and takes not started within 65 minutes of the recording start are listed as
+summary), and takes not started within 60 minutes of the recording start are listed as
 `skipped: budget`. `logs/tools.log` records the VHS, ttyd and browser versions,
-whether ttyd serves its page on the runner, and whether a minimal `cmd` take
-finishes with and without Chrome's sandbox and a PowerShell one without it
-(their logs and GIFs are `logs/probe-*`). Takes run with `VHS_NO_SANDBOX` set.
+whether ttyd serves its page on the runner, and whether minimal `cmd` and PowerShell
+takes finish with and without the browser's sandbox (their logs and GIFs are
+`logs/probe-*`). Takes run with `VHS_NO_SANDBOX` set, a workaround for VHS
+hanging in browser startup on the runner; remove it once the sandbox probes pass.
 
 ### Updating the recording tools
 
