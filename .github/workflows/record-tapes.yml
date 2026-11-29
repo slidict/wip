@@ -211,6 +211,7 @@ jobs:
               shell_args=(powershell -NoLogo -NoExit -Command
                 Set-Content -Path "$(cygpath -w "$marker")" -Value started)
               ttyd_pid=
+              ttyd_winpid=
               case $variant in
                 direct)
                   ttyd --port "$port" "${shell_args[@]}" > "$ttyd_log" 2>&1 &
@@ -222,9 +223,10 @@ jobs:
                   printf 'ttyd output stays in its own console for this variant\n' > "$ttyd_log"
                   start_args="'--port','$port'"
                   for arg in "${shell_args[@]}"; do start_args+=",'$arg'"; done
-                  timeout 30 powershell -NoProfile -Command \
-                    "Start-Process -FilePath '$(cygpath -w "$(command -v ttyd)")' -WindowStyle Hidden -ArgumentList $start_args" ||
-                    true
+                  # -PassThru prints the Windows process ID, kept to check its state later.
+                  ttyd_winpid=$(timeout 30 powershell -NoProfile -Command \
+                    "(Start-Process -FilePath '$(cygpath -w "$(command -v ttyd)")' -WindowStyle Hidden -PassThru -ArgumentList $start_args).Id" |
+                    tr -dc '0-9' || true)
                   ;;
                 *)
                   if [[ ! -x $alt_ttyd/$variant/ttyd.exe ]]; then
@@ -270,6 +272,16 @@ jobs:
                   ttyd_exit=0
                   wait "$ttyd_pid" 2> /dev/null || ttyd_exit=$?
                 fi
+              elif [[ $variant == new-console && $ttyd_alive == no ]]; then
+                # Not a child of this shell, so only its presence can be read, not its
+                # exit status.
+                if [[ -z $ttyd_winpid ]]; then
+                  ttyd_exit='unknown (no process id)'
+                elif tasklist //NH //FI "PID eq $ttyd_winpid" 2> /dev/null | grep -qi 'ttyd.exe'; then
+                  ttyd_exit='none (hung)'
+                else
+                  ttyd_exit='unknown (exited, not a child)'
+                fi
               fi
               taskkill //F //T //IM ttyd.exe > /dev/null 2>&1 || true
               websocket=no
@@ -283,6 +295,8 @@ jobs:
                 verdict='untested (no WebSocket)'
               elif [[ $ttyd_exit == 'none (hung)' ]]; then
                 verdict='stopped answering (process still running)'
+              elif [[ $ttyd_exit == 'unknown (no process id)' ]]; then
+                verdict='stopped answering (process state unknown)'
               elif [[ $ttyd_alive != yes && $shell_started == yes ]]; then
                 verdict="crashed after the shell ran (exit $ttyd_exit)"
               elif [[ $ttyd_alive != yes ]]; then
