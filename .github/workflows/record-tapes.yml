@@ -21,6 +21,9 @@ env:
   TTYD_SHA256: 'e33a27501b10b96981335bcba938b1145c7f52551a343e72160f00ab71832b37'
   FFMPEG_VERSION: '9.0.2'
   FFMPEG_SHA256: '60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba'
+  # Older ttyd releases the diagnostics compare against 1.7.7 (not used for recording).
+  TTYD_174_SHA256: '8d97b595d521715086195fc2738e85c523b01fdc33e469859dacd057314dd2e9'
+  TTYD_173_SHA256: '0d85063074de5f4d1a12431463391a61e356132b03471a93f466f34d248262fc'
 
 jobs:
   record:
@@ -109,6 +112,18 @@ jobs:
             "https://github.com/GyanD/codexffmpeg/releases/download/$($env:FFMPEG_VERSION)/$ffmpegName.zip" `
             'ffmpeg.zip' $env:FFMPEG_SHA256
 
+          # Older ttyd releases, used only by the diagnostics to compare with 1.7.7.
+          foreach ($alt in @(
+              @{ Version = '1.7.4'; Sha256 = $env:TTYD_174_SHA256 },
+              @{ Version = '1.7.3'; Sha256 = $env:TTYD_173_SHA256 })) {
+            $altDir = Join-Path $tools "ttyd-alt/$($alt.Version)"
+            New-Item -ItemType Directory -Path $altDir | Out-Null
+            $altExe = Get-VerifiedDownload `
+              "https://github.com/tsl0922/ttyd/releases/download/$($alt.Version)/ttyd.win32.exe" `
+              "ttyd-$($alt.Version).exe" $alt.Sha256
+            Move-Item -LiteralPath $altExe -Destination (Join-Path $altDir 'ttyd.exe')
+          }
+
           Expand-Archive -LiteralPath $vhs -DestinationPath $tools
           Expand-Archive -LiteralPath $ffmpeg -DestinationPath $tools
           Add-Content -Path $env:GITHUB_PATH -Value @(
@@ -145,11 +160,11 @@ jobs:
           artifact="$(cygpath -u "$RUNNER_TEMP")/tapes"
           mkdir -p "$artifact/gifs" "$artifact/logs" C:/wip-demo/docs
 
-          # Diagnostics. On this runner VHS hung in headless browser startup for cmd and
-          # PowerShell alike, with the browser's sandbox on or off, while the same tiny
-          # take finishes in seconds elsewhere. tools.log records the versions, whether
-          # ttyd serves its page, whether headless Chrome alone can load that page, and
-          # whether a minimal VHS take finishes.
+          # Diagnostics. On this runner ttyd 1.7.7 died with a segmentation fault as soon
+          # as a browser connected and it started the shell, so VHS waited for a terminal
+          # that was gone; the same ttyd binary works on a Windows 11 host. tools.log
+          # records the versions, then tries ttyd several ways, each with a headless
+          # Chrome screenshot of its page, and finally runs a minimal VHS take per shell.
           probe_dir="$(cygpath -u "$RUNNER_TEMP")/vhs-probe"
           mkdir -p "$probe_dir"
           {
@@ -167,56 +182,44 @@ jobs:
               fi
             done
 
-            ttyd --port 7681 powershell -NoLogo &
-            ttyd_pid=$!
-            sleep 5
-            curl -sS --max-time 10 -o /dev/null -w 'ttyd HTTP status: %{http_code}\n' http://127.0.0.1:7681/ || true
-
-            # Headless Chrome without VHS, each check with a fresh profile and Chrome's
-            # own log in logs/chrome-<check>.log.
+            # Each variant: start ttyd with PowerShell, load its page in headless Chrome
+            # (screenshot in logs/ttyd-<variant>.png), then report whether ttyd survived.
             chrome='C:/Program Files/Google/Chrome/Application/chrome.exe'
-            [[ -f $chrome ]] || printf 'chrome checks skipped: %s not found\n' "$chrome"
-            for check in blank-dom ttyd-dom ttyd-screenshot ttyd-screenshot-no-gpu; do
-              [[ -f $chrome ]] || break
-              args=(--headless --no-first-run --no-default-browser-check
-                --enable-logging=stderr --v=0
-                "--user-data-dir=$(cygpath -w "$probe_dir/profile-$check")")
-              screenshot="$probe_dir/chrome-$check.png"
-              case $check in
-                blank-dom) args+=(--dump-dom about:blank) ;;
-                ttyd-dom) args+=(--dump-dom http://127.0.0.1:7681/) ;;
-                ttyd-screenshot | ttyd-screenshot-no-gpu)
-                  [[ $check == *-no-gpu ]] && args+=(--disable-gpu)
-                  args+=(--window-size=1200,680 "--screenshot=$(cygpath -w "$screenshot")"
-                    http://127.0.0.1:7681/)
+            alt_ttyd="$(cygpath -u "$RUNNER_TEMP")/recording-tools/ttyd-alt"
+            port=7681
+            for variant in direct new-console 1.7.4 1.7.3; do
+              [[ -f $chrome ]] || { printf 'ttyd checks skipped: %s not found\n' "$chrome"; break; }
+              port=$(( port + 1 ))
+              ttyd_log="$artifact/logs/ttyd-$variant.log"
+              case $variant in
+                direct) ttyd --port "$port" powershell -NoLogo > "$ttyd_log" 2>&1 & ;;
+                new-console)
+                  # A console of its own, in case ttyd needs one to start the shell.
+                  cmd //c start "ttyd" //min "$(cygpath -w "$(command -v ttyd)")" \
+                    --port "$port" powershell -NoLogo > "$ttyd_log" 2>&1
                   ;;
+                *) "$alt_ttyd/$variant/ttyd.exe" --port "$port" powershell -NoLogo \
+                  > "$ttyd_log" 2>&1 & ;;
               esac
+              sleep 3
+              screenshot="$probe_dir/ttyd-$variant.png"
               check_status=0
-              timeout --kill-after=5 60 "$chrome" "${args[@]}" \
-                > "$probe_dir/chrome-$check.out" 2> "$artifact/logs/chrome-$check.log" ||
-                check_status=$?
+              timeout --kill-after=5 60 "$chrome" --headless --no-first-run \
+                --no-default-browser-check \
+                "--user-data-dir=$(cygpath -w "$probe_dir/profile-$variant")" \
+                --window-size=1200,680 "--screenshot=$(cygpath -w "$screenshot")" \
+                "http://127.0.0.1:$port/" > /dev/null 2>&1 || check_status=$?
               taskkill //F //T //IM chrome.exe > /dev/null 2>&1 || true
-              check_result="exit $check_status, $(wc -c < "$probe_dir/chrome-$check.out") bytes of output"
-              if [[ -s $probe_dir/chrome-$check.out ]]; then
-                # The DOM a check printed, partial output of a timed-out one included.
-                cp "$probe_dir/chrome-$check.out" "$artifact/logs/chrome-$check.out.html"
-              fi
-              # Chrome also exits 0 on its own error page, so look for ttyd's terminal.
-              if [[ $check == ttyd-dom ]]; then
-                if grep -qi 'xterm' "$probe_dir/chrome-$check.out"; then
-                  check_result+=', ttyd page'
-                else
-                  check_result+=', not the ttyd page'
-                fi
-              fi
+              sleep 2
+              ttyd_alive="$(tasklist //NH //FI "IMAGENAME eq ttyd.exe" 2> /dev/null | grep -ci 'ttyd.exe')"
+              taskkill //F //T //IM ttyd.exe > /dev/null 2>&1 || true
+              check_result="chrome exit $check_status, ttyd processes after connect: $ttyd_alive"
               if [[ -s $screenshot ]]; then
                 cp "$screenshot" "$artifact/logs/"
                 check_result+=', screenshot written'
               fi
-              printf 'chrome-%s: %s\n' "$check" "$check_result"
+              printf 'ttyd-%s: %s\n' "$variant" "$check_result"
             done
-            kill "$ttyd_pid" 2> /dev/null || true
-            taskkill //F //T //IM ttyd.exe > /dev/null 2>&1 || true
 
             for probe_shell in cmd powershell; do
               probe_name="probe-$probe_shell"
@@ -257,8 +260,8 @@ jobs:
             done
           } > "$artifact/logs/tools.log" 2>&1 || true
           # The budget starts after the diagnostics, about 12 minutes at worst: version
-          # checks (4 x 30 s), the ttyd check (15 s), four Chrome checks (65 s each), and
-          # two VHS probes (100 s each) with their frame counts (60 s each).
+          # checks (4 x 30 s), four ttyd variants (70 s each), and two VHS probes
+          # (100 s each) with their frame counts (60 s each).
           deadline=$(( SECONDS + RECORD_BUDGET_SECONDS ))
           cp -R docs/tapes C:/wip-demo/docs/
           cd C:/wip-demo
