@@ -17,9 +17,10 @@ permissions:
 env:
   VHS_VERSION: '0.12.1'
   VHS_SHA256: 'acaefb840663123fb9cf4a211b5ca8d14bf248e30780a0a436fab7a675615f26'
-  # ttyd 1.7.4 and 1.7.7 crash with a segmentation fault on the windows-2025 runner as soon as
-  # a browser connects; 1.7.3 starts the shell. Check a newer release on the runner before
-  # moving to it (the README's "Updating the recording tools").
+  # ttyd 1.7.4 and 1.7.7 crash with a segmentation fault on the windows-latest runner (the
+  # windows-2025 image when this was checked) as soon as a browser connects; 1.7.3 starts the
+  # shell. Check a newer release on the runner before moving to it (the README's "Updating
+  # the recording tools").
   TTYD_VERSION: '1.7.3'
   TTYD_SHA256: '0d85063074de5f4d1a12431463391a61e356132b03471a93f466f34d248262fc'
   FFMPEG_VERSION: '9.0.2'
@@ -145,6 +146,15 @@ jobs:
               taskkill //F //T //IM "$image" > /dev/null 2>&1 || true
             done
           }
+          # What a failed take left running. No ttyd.exe while the browser is still there
+          # means ttyd died, as ttyd 1.7.4 and later did on this runner.
+          log_take_processes() {
+            local image
+            for image in ttyd.exe chrome.exe msedge.exe; do
+              printf '%s processes left: %s\n' "$image" \
+                "$(tasklist //NH //FI "IMAGENAME eq $image" 2> /dev/null | grep -ci "$image")"
+            done
+          }
           artifact="$(cygpath -u "$RUNNER_TEMP")/tapes"
           mkdir -p "$artifact/gifs" "$artifact/logs" C:/wip-demo/docs
 
@@ -187,11 +197,7 @@ jobs:
               probe_status=0
               (cd "$probe_dir" && timeout --kill-after=10 90 vhs "$probe_name.tape") \
                 > "$artifact/logs/$probe_name.log" 2>&1 || probe_status=$?
-              # Which browser VHS started.
-              for image in chrome.exe msedge.exe; do
-                printf '%s browser processes left: %s %s\n' "$probe_name" "$image" \
-                  "$(tasklist //NH //FI "IMAGENAME eq $image" 2> /dev/null | grep -ci "$image")"
-              done
+              log_take_processes | sed "s/^/$probe_name: /"
               stop_take_processes
               probe_frames='no GIF'
               if [[ -s $probe_dir/$probe_name.gif ]]; then
@@ -246,6 +252,8 @@ jobs:
             timeout --kill-after=30 "$TAKE_TIMEOUT_SECONDS" \
               vhs "docs/tapes/$slug.tape" > "$vhs_log" 2>&1 || status=$?
             if (( status != 0 )); then
+              printf '\n' >> "$vhs_log"
+              log_take_processes >> "$vhs_log"
               stop_take_processes
               if (( status == 124 || status == 137 )); then
                 printf '\nStopped: the take exceeded its %s-second limit.\n' \

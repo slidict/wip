@@ -6,7 +6,8 @@ The GIFs are recorded on a Windows host and committed next to their tapes.
 ## Tools
 
 The host-tested versions are VHS 0.12.1, ttyd 1.7.7, and FFmpeg 9.0.2,
-on Windows 11 with WSLC 3.0.3.0. The first seven takes were recorded with
+on Windows 11 with WSLC 3.0.3.0 (the workflow uses ttyd 1.7.3; see
+"Updating the recording tools"). The first seven takes were recorded with
 wip 2.12.0; the security-scan take needs wip 2.12.1 or newer, because it
 declares `command:` on its sandboxes, which 2.12.0 rejects as an unsupported key.
 The `wip-init`, `wip-ps`, `wip-config`, and `wip-volume` takes were recorded with
@@ -57,9 +58,11 @@ A mismatch stops the run before anything is recorded. Update the versions listed
 under **Tools** above when the recordings are made with the new tools.
 
 The workflow uses ttyd 1.7.3, older than the host-tested 1.7.7: on the
-`windows-2025` runner, ttyd 1.7.4 and 1.7.7 crash with a segmentation fault as
-soon as a browser connects, so every take hung until its time limit. Before
-moving ttyd forward, run the workflow on one slug and check that the
+`windows-latest` runner (the `windows-2025` image when this was checked), ttyd
+1.7.4 and 1.7.7 crash with a segmentation fault as soon as a browser connects,
+so every take hung until its time limit. A failed take's VHS log lists the
+ttyd and browser processes it left; no `ttyd.exe` there points to this crash.
+Before moving ttyd forward, run the workflow on one slug and check that the
 `logs/tools.log` probes finish.
 
 ## Prepare the recording directory
