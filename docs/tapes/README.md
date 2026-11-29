@@ -43,13 +43,8 @@ fewer than three distinct images (counted by frame hash, so a blinking cursor al
 A hung step fails its take instead of the whole job: preparation stops after
 20 minutes and VHS after 10 (`prepare timed out`, `vhs timed out` in the job
 summary), and takes not started within 55 minutes of the recording start are listed as
-`skipped: budget`. `logs/tools.log` records the VHS, ttyd and browser versions.
-It then starts ttyd several ways (directly, in a console of its own, and as
-older releases), holds each page open in headless Chrome, and reports whether
-the shell ran and whether ttyd survived the connection (logs in `logs/ttyd-*`
-and `logs/chrome-ttyd-*`).
-Last, it shows whether minimal `cmd` and PowerShell takes finish
-(`logs/probe-*`).
+`skipped: budget`. `logs/tools.log` records the VHS, ttyd and browser versions
+and whether minimal `cmd` and PowerShell takes finish (`logs/probe-*`).
 
 ### Updating the recording tools
 
@@ -60,6 +55,12 @@ asset the workflow names for the new version and take its SHA-256 with
 `Get-FileHash -Algorithm SHA256` (or the digest GitHub shows for the asset).
 A mismatch stops the run before anything is recorded. Update the versions listed
 under **Tools** above when the recordings are made with the new tools.
+
+The workflow uses ttyd 1.7.3, older than the host-tested 1.7.7: on the
+`windows-2025` runner, ttyd 1.7.4 and 1.7.7 crash with a segmentation fault as
+soon as a browser connects, so every take hung until its time limit. Before
+moving ttyd forward, run the workflow on one slug and check that the
+`logs/tools.log` probes finish.
 
 ## Prepare the recording directory
 
