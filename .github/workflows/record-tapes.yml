@@ -275,9 +275,15 @@ jobs:
               elif [[ $variant == new-console && $ttyd_alive == no ]]; then
                 # Not a child of this shell, so only its presence can be read, not its
                 # exit status.
+                lookup_status=0
+                lookup=
+                [[ -n $ttyd_winpid ]] &&
+                  { lookup=$(tasklist //NH //FI "PID eq $ttyd_winpid" 2> /dev/null) || lookup_status=$?; }
                 if [[ -z $ttyd_winpid ]]; then
                   ttyd_exit='unknown (no process id)'
-                elif tasklist //NH //FI "PID eq $ttyd_winpid" 2> /dev/null | grep -qi 'ttyd.exe'; then
+                elif (( lookup_status != 0 )); then
+                  ttyd_exit='unknown (process lookup failed)'
+                elif grep -qi 'ttyd.exe' <<< "$lookup"; then
                   ttyd_exit='none (hung)'
                 else
                   ttyd_exit='unknown (exited, not a child)'
@@ -295,7 +301,7 @@ jobs:
                 verdict='untested (no WebSocket)'
               elif [[ $ttyd_exit == 'none (hung)' ]]; then
                 verdict='stopped answering (process still running)'
-              elif [[ $ttyd_exit == 'unknown (no process id)' ]]; then
+              elif [[ $ttyd_exit == 'unknown (no process id)' || $ttyd_exit == 'unknown (process lookup failed)' ]]; then
                 verdict='stopped answering (process state unknown)'
               elif [[ $ttyd_alive != yes && $shell_started == yes ]]; then
                 verdict="crashed after the shell ran (exit $ttyd_exit)"
