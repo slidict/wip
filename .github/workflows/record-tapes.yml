@@ -17,8 +17,12 @@ permissions:
 env:
   VHS_VERSION: '0.12.1'
   VHS_SHA256: 'acaefb840663123fb9cf4a211b5ca8d14bf248e30780a0a436fab7a675615f26'
-  TTYD_VERSION: '1.7.7'
-  TTYD_SHA256: 'e33a27501b10b96981335bcba938b1145c7f52551a343e72160f00ab71832b37'
+  # ttyd 1.7.4 and 1.7.7 crash with a segmentation fault on the windows-latest runner (the
+  # windows-2025 image when this was checked) as soon as a browser connects; 1.7.3 starts the
+  # shell. Check a newer release on the runner before moving to it (the README's "Updating
+  # the recording tools").
+  TTYD_VERSION: '1.7.3'
+  TTYD_SHA256: '0d85063074de5f4d1a12431463391a61e356132b03471a93f466f34d248262fc'
   FFMPEG_VERSION: '9.0.2'
   FFMPEG_SHA256: '60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba'
 
@@ -122,12 +126,95 @@ jobs:
         shell: bash
         env:
           SELECTED_TAPES: ${{ steps.selection.outputs.tapes }}
+          # Limits that keep a hung step from using up the 120-minute job, so the failure
+          # summary and the artifact upload still run. A take starting before the budget
+          # ends can take up to PREPARE + TAKE + 60 seconds more.
+          PREPARE_TIMEOUT_SECONDS: '1200'
+          TAKE_TIMEOUT_SECONDS: '600'
+          RECORD_BUDGET_SECONDS: '3300'
         run: |
-          for tool in wip wslc vhs ttyd ffmpeg; do
+          for tool in wip wslc vhs ttyd ffmpeg timeout; do
             command -v "$tool"
           done
+          # Windows also ships a timeout.exe that takes other arguments; require GNU timeout.
+          timeout --version | head -n 1 | grep -q 'GNU coreutils'
+
+          # Stops what a failed take can leave running: VHS, its ttyd and browser, its FFmpeg.
+          stop_take_processes() {
+            local image
+            for image in vhs.exe ttyd.exe chrome.exe msedge.exe ffmpeg.exe; do
+              taskkill //F //T //IM "$image" > /dev/null 2>&1 || true
+            done
+          }
+          # What a failed take left running. No ttyd.exe while the browser is still there
+          # means ttyd died, as ttyd 1.7.4 and later did on this runner.
+          log_take_processes() {
+            local image
+            for image in ttyd.exe chrome.exe msedge.exe; do
+              printf '%s processes left: %s\n' "$image" \
+                "$(tasklist //NH //FI "IMAGENAME eq $image" 2> /dev/null | grep -ci "$image")"
+            done
+          }
           artifact="$(cygpath -u "$RUNNER_TEMP")/tapes"
           mkdir -p "$artifact/gifs" "$artifact/logs" C:/wip-demo/docs
+
+          # Diagnostics. tools.log records the VHS, ttyd and browser versions and runs a
+          # minimal VHS take per shell, so a broken recording setup shows before the takes.
+          probe_dir="$(cygpath -u "$RUNNER_TEMP")/vhs-probe"
+          mkdir -p "$probe_dir"
+          {
+            timeout 30 vhs --version || true
+            timeout 30 ttyd --version || true
+            for browser in \
+              'C:/Program Files/Google/Chrome/Application/chrome.exe' \
+              'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'; do
+              if [[ -f $browser ]]; then
+                printf 'browser: %s ' "$browser"
+                timeout 30 powershell -NoProfile -Command \
+                  "(Get-Item -LiteralPath '$browser').VersionInfo.ProductVersion" || echo
+              else
+                printf 'browser: not found at %s\n' "$browser"
+              fi
+            done
+
+            for probe_shell in cmd powershell; do
+              probe_name="probe-$probe_shell"
+              # Same size, font and theme as the real takes; PowerShell also gets their
+              # hidden prompt setup, so a pass here means a real take's setup works.
+              {
+                printf '%s\n' \
+                  "Output $probe_name.gif" \
+                  "Set Shell \"$probe_shell\"" \
+                  'Set FontSize 18' 'Set Width 1200' 'Set Height 680' \
+                  'Set Theme "Dracula"' 'Set Padding 20'
+                if [[ $probe_shell == powershell ]]; then
+                  printf '%s\n' 'Hide' \
+                    "Type@0ms \"function global:prompt { '\$ ' }; Clear-Host\"" \
+                    'Enter' 'Sleep 500ms' 'Show'
+                fi
+                printf '%s\n' 'Type "echo probe"' 'Enter' 'Sleep 1s'
+              } > "$probe_dir/$probe_name.tape"
+              probe_status=0
+              (cd "$probe_dir" && timeout --kill-after=10 90 vhs "$probe_name.tape") \
+                > "$artifact/logs/$probe_name.log" 2>&1 || probe_status=$?
+              log_take_processes | sed "s/^/$probe_name: /"
+              stop_take_processes
+              probe_frames='no GIF'
+              if [[ -s $probe_dir/$probe_name.gif ]]; then
+                # Kept with the logs, not the tape GIFs, and counted like a real take
+                # so a blank recording does not read as a pass.
+                cp "$probe_dir/$probe_name.gif" "$artifact/logs/"
+                probe_frames="$(timeout 60 ffmpeg -hide_banner -loglevel error \
+                  -i "$probe_dir/$probe_name.gif" -f framehash -hash md5 - 2> /dev/null |
+                  awk -F', *' '!/^#/ && NF >= 6 { print $NF }' | sort -u | wc -l) distinct images"
+              fi
+              printf '%s: exit %s, %s\n' "$probe_name" "$probe_status" "$probe_frames"
+            done
+          } > "$artifact/logs/tools.log" 2>&1 || true
+          # The budget starts after the diagnostics, about 8 minutes at worst: version
+          # checks (4 x 30 s) and two VHS probes (100 s each) with their frame counts
+          # (60 s each).
+          deadline=$(( SECONDS + RECORD_BUDGET_SECONDS ))
           cp -R docs/tapes C:/wip-demo/docs/
           cd C:/wip-demo
           touch .wip-tapes-recording
@@ -139,13 +226,42 @@ jobs:
           for slug in "${slugs[@]}"; do
             prepare_log="$artifact/logs/$slug.prepare.log"
             vhs_log="$artifact/logs/$slug.vhs.log"
-            if ! bash docs/tapes/prepare.sh "$slug" > "$prepare_log" 2>&1; then
-              printf 'Skipped because preparation failed.\n' > "$vhs_log"
-              failures+=("$slug (prepare)")
+            if (( SECONDS >= deadline )); then
+              printf 'Skipped: the %s-second recording budget ran out.\n' \
+                "$RECORD_BUDGET_SECONDS" > "$vhs_log"
+              failures+=("$slug (skipped: budget)")
               continue
             fi
-            if ! vhs "docs/tapes/$slug.tape" > "$vhs_log" 2>&1; then
-              failures+=("$slug (vhs)")
+            status=0
+            timeout --kill-after=30 "$PREPARE_TIMEOUT_SECONDS" \
+              bash docs/tapes/prepare.sh "$slug" > "$prepare_log" 2>&1 || status=$?
+            if (( status != 0 )); then
+              if (( status == 124 || status == 137 )); then
+                printf '\nStopped: preparation exceeded its %s-second limit.\n' \
+                  "$PREPARE_TIMEOUT_SECONDS" >> "$prepare_log"
+                failures+=("$slug (prepare timed out)")
+              else
+                failures+=("$slug (prepare)")
+              fi
+              printf 'Skipped because preparation failed.\n' > "$vhs_log"
+              continue
+            fi
+            # A take that hangs (VHS once waited two hours for its browser) must not use up
+            # the job: stop it, clear what it left running, and go on to the next take.
+            status=0
+            timeout --kill-after=30 "$TAKE_TIMEOUT_SECONDS" \
+              vhs "docs/tapes/$slug.tape" > "$vhs_log" 2>&1 || status=$?
+            if (( status != 0 )); then
+              printf '\n' >> "$vhs_log"
+              log_take_processes >> "$vhs_log"
+              stop_take_processes
+              if (( status == 124 || status == 137 )); then
+                printf '\nStopped: the take exceeded its %s-second limit.\n' \
+                  "$TAKE_TIMEOUT_SECONDS" >> "$vhs_log"
+                failures+=("$slug (vhs timed out)")
+              else
+                failures+=("$slug (vhs)")
+              fi
               continue
             fi
             if [[ ! -s docs/tapes/$slug.gif ]]; then

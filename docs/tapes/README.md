@@ -6,7 +6,8 @@ The GIFs are recorded on a Windows host and committed next to their tapes.
 ## Tools
 
 The host-tested versions are VHS 0.12.1, ttyd 1.7.7, and FFmpeg 9.0.2,
-on Windows 11 with WSLC 3.0.3.0. The first seven takes were recorded with
+on Windows 11 with WSLC 3.0.3.0 (the workflow uses ttyd 1.7.3; see
+"Updating the recording tools"). The first seven takes were recorded with
 wip 2.12.0; the security-scan take needs wip 2.12.1 or newer, because it
 declares `command:` on its sandboxes, which 2.12.0 rejects as an unsupported key.
 The `wip-init`, `wip-ps`, `wip-config`, and `wip-volume` takes were recorded with
@@ -40,6 +41,12 @@ frame of every take, confirm the output is in English, and scan the whole GIF
 for internal details before committing it. The workflow flags recordings with
 fewer than three distinct images (counted by frame hash, so a blinking cursor alone does not pass) and keeps the GIF and logs for inspection.
 
+A hung step fails its take instead of the whole job: preparation stops after
+20 minutes and VHS after 10 (`prepare timed out`, `vhs timed out` in the job
+summary), and takes not started within 55 minutes of the recording start are listed as
+`skipped: budget`. `logs/tools.log` records the VHS, ttyd and browser versions
+and whether minimal `cmd` and PowerShell takes finish (`logs/probe-*`).
+
 ### Updating the recording tools
 
 The workflow pins VHS, ttyd and FFmpeg in the `env` block at the top of
@@ -49,6 +56,14 @@ asset the workflow names for the new version and take its SHA-256 with
 `Get-FileHash -Algorithm SHA256` (or the digest GitHub shows for the asset).
 A mismatch stops the run before anything is recorded. Update the versions listed
 under **Tools** above when the recordings are made with the new tools.
+
+The workflow uses ttyd 1.7.3, older than the host-tested 1.7.7: on the
+`windows-latest` runner (the `windows-2025` image when this was checked), ttyd
+1.7.4 and 1.7.7 crash with a segmentation fault as soon as a browser connects,
+so every take hung until its time limit. A failed take's VHS log lists the
+ttyd and browser processes it left; no `ttyd.exe` there points to this crash.
+Before moving ttyd forward, run the workflow on one slug and check that the
+`logs/tools.log` probes finish.
 
 ## Prepare the recording directory
 
