@@ -40,6 +40,12 @@ frame of every take, confirm the output is in English, and scan the whole GIF
 for internal details before committing it. The workflow flags recordings with
 fewer than three distinct images (counted by frame hash, so a blinking cursor alone does not pass) and keeps the GIF and logs for inspection.
 
+A hung step fails its take instead of the whole job: preparation stops after
+20 minutes and VHS after 10 (`prepare timed out`, `vhs timed out` in the job
+summary), and takes not started within 70 minutes are listed as
+`skipped: budget`. `logs/tools.log` records the VHS and ttyd versions and
+whether ttyd serves its page on the runner.
+
 ### Updating the recording tools
 
 The workflow pins VHS, ttyd and FFmpeg in the `env` block at the top of
