@@ -127,7 +127,7 @@ jobs:
           # ends can take up to PREPARE + TAKE + 60 seconds more.
           PREPARE_TIMEOUT_SECONDS: '1200'
           TAKE_TIMEOUT_SECONDS: '600'
-          RECORD_BUDGET_SECONDS: '3600'
+          RECORD_BUDGET_SECONDS: '3300'
         run: |
           for tool in wip wslc vhs ttyd ffmpeg timeout; do
             command -v "$tool"
@@ -175,6 +175,7 @@ jobs:
             # Headless Chrome without VHS, each check with a fresh profile and Chrome's
             # own log in logs/chrome-<check>.log.
             chrome='C:/Program Files/Google/Chrome/Application/chrome.exe'
+            [[ -f $chrome ]] || printf 'chrome checks skipped: %s not found\n' "$chrome"
             for check in blank-dom ttyd-dom ttyd-screenshot ttyd-screenshot-no-gpu; do
               [[ -f $chrome ]] || break
               args=(--headless --no-first-run --no-default-browser-check
@@ -196,6 +197,14 @@ jobs:
                 check_status=$?
               taskkill //F //T //IM chrome.exe > /dev/null 2>&1 || true
               check_result="exit $check_status, $(wc -c < "$probe_dir/chrome-$check.out") bytes of output"
+              # Chrome also exits 0 on its own error page, so look for ttyd's terminal.
+              if [[ $check == ttyd-dom ]]; then
+                if grep -qi 'xterm' "$probe_dir/chrome-$check.out"; then
+                  check_result+=', ttyd page'
+                else
+                  check_result+=', not the ttyd page'
+                fi
+              fi
               if [[ -s $screenshot ]]; then
                 cp "$screenshot" "$artifact/logs/"
                 check_result+=', screenshot written'
@@ -203,7 +212,7 @@ jobs:
               printf 'chrome-%s: %s\n' "$check" "$check_result"
             done
             kill "$ttyd_pid" 2> /dev/null || true
-            taskkill //F //IM ttyd.exe > /dev/null 2>&1 || true
+            taskkill //F //T //IM ttyd.exe > /dev/null 2>&1 || true
 
             for probe_shell in cmd powershell; do
               probe_name="probe-$probe_shell"
@@ -225,6 +234,11 @@ jobs:
               probe_status=0
               (cd "$probe_dir" && timeout --kill-after=10 90 vhs "$probe_name.tape") \
                 > "$artifact/logs/$probe_name.log" 2>&1 || probe_status=$?
+              # Which browser VHS started (Chrome above is only checked on its own).
+              for image in chrome.exe msedge.exe; do
+                printf '%s browser processes left: %s %s\n' "$probe_name" "$image" \
+                  "$(tasklist //NH //FI "IMAGENAME eq $image" 2> /dev/null | grep -ci "$image")"
+              done
               stop_take_processes
               probe_frames='no GIF'
               if [[ -s $probe_dir/$probe_name.gif ]]; then
@@ -238,8 +252,9 @@ jobs:
               printf '%s: exit %s, %s\n' "$probe_name" "$probe_status" "$probe_frames"
             done
           } > "$artifact/logs/tools.log" 2>&1 || true
-          # The budget starts after the diagnostics: four Chrome checks of at most
-          # 65 seconds and two VHS probes of at most 100, about eight minutes at worst.
+          # The budget starts after the diagnostics, about 12 minutes at worst: version
+          # checks (4 x 30 s), the ttyd check (15 s), four Chrome checks (65 s each), and
+          # two VHS probes (100 s each) with their frame counts (60 s each).
           deadline=$(( SECONDS + RECORD_BUDGET_SECONDS ))
           cp -R docs/tapes C:/wip-demo/docs/
           cd C:/wip-demo
