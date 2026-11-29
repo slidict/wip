@@ -44,8 +44,9 @@ A hung step fails its take instead of the whole job: preparation stops after
 20 minutes and VHS after 10 (`prepare timed out`, `vhs timed out` in the job
 summary), and takes not started within 65 minutes of the recording start are listed as
 `skipped: budget`. `logs/tools.log` records the VHS, ttyd and browser versions,
-whether ttyd serves its page on the runner, and whether a minimal `cmd` and
-PowerShell take finish (their logs and GIFs are `logs/probe-*`).
+whether ttyd serves its page on the runner, and whether a minimal `cmd` take
+finishes with and without Chrome's sandbox and a PowerShell one without it
+(their logs and GIFs are `logs/probe-*`). Takes run with `VHS_NO_SANDBOX` set.
 
 ### Updating the recording tools
 
