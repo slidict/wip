@@ -192,11 +192,12 @@ jobs:
               fi
             done
 
-            # Each variant: start ttyd with PowerShell, wait for its port, load the page in
-            # headless Chrome, then report whether Chrome's WebSocket opened, whether ttyd
-            # logged starting the shell, and whether ttyd is still running. Chrome takes
-            # its screenshot before the shell draws a prompt, so the screenshot only shows
-            # that the page loaded; ttyd's log is the evidence that the shell started.
+            # Each variant: start ttyd with a PowerShell that first creates a marker file,
+            # wait for its port, hold the page open in headless Chrome for 10 seconds
+            # (ttyd stops the shell when the browser leaves, so a quick screenshot is too
+            # short for it to start), then report whether Chrome's WebSocket opened,
+            # whether the shell started (the marker exists), and whether ttyd still
+            # answers.
             chrome='C:/Program Files/Google/Chrome/Application/chrome.exe'
             alt_ttyd="$(cygpath -u "$RUNNER_TEMP")/recording-tools/ttyd-alt"
             port=7681
@@ -204,18 +205,25 @@ jobs:
               [[ -f $chrome ]] || { printf 'ttyd checks skipped: %s not found\n' "$chrome"; break; }
               port=$(( port + 1 ))
               ttyd_log="$artifact/logs/ttyd-$variant.log"
+              marker="$probe_dir/shell-$variant.txt"
+              rm -f "$marker"
+              # The shell ttyd starts: PowerShell that creates the marker, then stays open.
+              shell_args=(powershell -NoLogo -NoExit -Command
+                Set-Content -Path "$(cygpath -w "$marker")" -Value started)
               ttyd_pid=
               case $variant in
                 direct)
-                  ttyd --port "$port" powershell -NoLogo > "$ttyd_log" 2>&1 &
+                  ttyd --port "$port" "${shell_args[@]}" > "$ttyd_log" 2>&1 &
                   ttyd_pid=$!
                   ;;
                 new-console)
                   # A console of its own, in case ttyd needs one to start the shell. Its
                   # output stays in that console, so this variant has no ttyd log.
                   printf 'ttyd output stays in its own console for this variant\n' > "$ttyd_log"
+                  start_args="'--port','$port'"
+                  for arg in "${shell_args[@]}"; do start_args+=",'$arg'"; done
                   timeout 30 powershell -NoProfile -Command \
-                    "Start-Process -FilePath '$(cygpath -w "$(command -v ttyd)")' -WindowStyle Hidden -ArgumentList '--port','$port','powershell','-NoLogo'" ||
+                    "Start-Process -FilePath '$(cygpath -w "$(command -v ttyd)")' -WindowStyle Hidden -ArgumentList $start_args" ||
                     true
                   ;;
                 *)
@@ -223,7 +231,7 @@ jobs:
                     printf 'ttyd-%s: not installed\n' "$variant"
                     continue
                   fi
-                  "$alt_ttyd/$variant/ttyd.exe" --port "$port" powershell -NoLogo > "$ttyd_log" 2>&1 &
+                  "$alt_ttyd/$variant/ttyd.exe" --port "$port" "${shell_args[@]}" > "$ttyd_log" 2>&1 &
                   ttyd_pid=$!
                   ;;
               esac
@@ -238,45 +246,45 @@ jobs:
                 printf 'ttyd-%s: port %s not reachable (HTTP %s)\n' "$variant" "$port" "$http_status"
                 continue
               fi
-              screenshot="$probe_dir/ttyd-$variant.png"
               chrome_log="$artifact/logs/chrome-ttyd-$variant.log"
+              # Exit 124 is the expected end: the page was held until the timeout.
               check_status=0
-              timeout --kill-after=5 60 "$chrome" --headless --no-first-run \
+              timeout --kill-after=5 10 "$chrome" --headless --no-first-run \
                 --no-default-browser-check --enable-logging=stderr --v=0 \
+                --remote-debugging-port=0 \
                 "--user-data-dir=$(cygpath -w "$probe_dir/profile-$variant")" \
-                --window-size=1200,680 "--screenshot=$(cygpath -w "$screenshot")" \
                 "http://127.0.0.1:$port/" > /dev/null 2> "$chrome_log" || check_status=$?
               taskkill //F //T //IM chrome.exe > /dev/null 2>&1 || true
-              sleep 2
-              # Alive means the port still answers after the browser left.
+              sleep 3
+              # Alive means the port still answers after the browser left. A ttyd that
+              # died on its own reports its exit status (139 is a segmentation fault).
               ttyd_alive=no
               [[ $(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/" || true) == 200 ]] &&
                 ttyd_alive=yes
-              # ttyd buffers its log, so stop it with a signal (which lets it write the log)
-              # and read its exit status: 139 is a segmentation fault, 143 our own stop.
               ttyd_exit=n/a
-              if [[ -n $ttyd_pid ]]; then
-                kill "$ttyd_pid" 2> /dev/null || true
+              if [[ -n $ttyd_pid && $ttyd_alive == no ]]; then
                 ttyd_exit=0
                 wait "$ttyd_pid" 2> /dev/null || ttyd_exit=$?
               fi
               taskkill //F //T //IM ttyd.exe > /dev/null 2>&1 || true
               websocket=no
               grep -q 'websocket connection opened' "$chrome_log" && websocket=yes
-              shell_started=unknown
-              if [[ -n $ttyd_pid ]]; then
-                shell_started=no
-                grep -q 'started process' "$ttyd_log" && shell_started=yes
+              shell_started=no
+              [[ -f $marker ]] && shell_started=yes
+              # The verdict needs the browser to have reached the terminal. A ttyd that
+              # stops answering after that crashed; one still answering survived only if
+              # its shell started.
+              if [[ $websocket != yes ]]; then
+                verdict='untested (no WebSocket)'
+              elif [[ $ttyd_alive != yes ]]; then
+                verdict="crashed (exit $ttyd_exit)"
+              elif [[ $shell_started == yes ]]; then
+                verdict=survived
+              else
+                verdict='shell did not run'
               fi
-              check_result="chrome exit $check_status, websocket $websocket, shell started $shell_started, ttyd alive after $ttyd_alive, ttyd exit $ttyd_exit"
-              # Survival only counts if the browser reached the terminal; otherwise ttyd
-              # never had to start the shell.
-              [[ $websocket == yes ]] || check_result="untested (no WebSocket): $check_result"
-              if [[ -s $screenshot ]]; then
-                cp "$screenshot" "$artifact/logs/"
-                check_result+=', screenshot written'
-              fi
-              printf 'ttyd-%s: %s\n' "$variant" "$check_result"
+              printf 'ttyd-%s: %s: chrome exit %s, websocket %s, shell started %s, ttyd alive after %s, ttyd exit %s\n' \
+                "$variant" "$verdict" "$check_status" "$websocket" "$shell_started" "$ttyd_alive" "$ttyd_exit"
             done
 
             for probe_shell in cmd powershell; do
