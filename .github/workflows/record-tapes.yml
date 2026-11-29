@@ -269,6 +269,9 @@ jobs:
                 grep -q 'started process' "$ttyd_log" && shell_started=yes
               fi
               check_result="chrome exit $check_status, websocket $websocket, shell started $shell_started, ttyd alive after $ttyd_alive, ttyd exit $ttyd_exit"
+              # Survival only counts if the browser reached the terminal; otherwise ttyd
+              # never had to start the shell.
+              [[ $websocket == yes ]] || check_result="untested (no WebSocket): $check_result"
               if [[ -s $screenshot ]]; then
                 cp "$screenshot" "$artifact/logs/"
                 check_result+=', screenshot written'
