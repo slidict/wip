@@ -12,8 +12,8 @@ wip 2.12.0; the security-scan take needs wip 2.12.1 or newer, because it
 declares `command:` on its sandboxes, which 2.12.0 rejects as an unsupported key.
 The `wip-init`, `wip-ps`, `wip-config`, and `wip-volume` takes were recorded with
 wip 2.14.0 and WSLC 3.0.5. The `wip-doctor` take was recorded by the
-**Record tapes** workflow (VHS 0.12.1, ttyd 1.7.3, FFmpeg 9.0.2, wip built from
-the recorded commit). Install the recording tools from the
+**Record tapes** workflow with wip 2.15.0 built from the recorded commit
+(VHS 0.12.1, ttyd 1.7.3, FFmpeg 9.0.2). Install the recording tools from the
 [VHS instructions](https://github.com/charmbracelet/vhs#installation),
 [ttyd releases](https://github.com/tsl0922/ttyd/releases), and
 [FFmpeg downloads](https://ffmpeg.org/download.html).
@@ -195,7 +195,9 @@ unrelated networks. The command follows the
 [WSLC network cleanup example](https://github.com/microsoft/WSL/blob/master/test/windows/wslc/e2e/WSLCE2EHelpers.cpp).
 
 Before accepting the new takes, confirm init displays the generated starter, ps shows both
-running containers, config shows the effective fixture, and volume ends at `not found`.
+running containers, config shows the effective fixture, volume ends at `not found`,
+and doctor shows no `[FAIL]` line. Its `[WARN]` about the local AI server is
+expected where no Ollama or LM Studio server runs, as on the workflow runner.
 
 ## Retake after a behavior change
 
@@ -213,7 +215,7 @@ running containers, config shows the effective fixture, and volume ends at `not 
 | wip-ps | wip ps | primary and sidecar status after startup |
 | wip-config | wip config | effective fixture configuration |
 | wip-volume | wip volume | create, status, destroy, status |
-| wip-doctor | wip doctor | fixture diagnostics |
+| wip-doctor | wip doctor | fixture diagnostics, ending with the local AI server warning |
 
 When a command or output changes, edit the corresponding tape in this table.
 Check flags in `src/Wip.Cli/Program.cs` and behavior in
@@ -246,8 +248,8 @@ when retaking these recordings; Bash is used only for preparation outside VHS.
 Visible typing and sleeps budget roughly 6-20 seconds per take before VHS key
 overhead. The sidecar waits two seconds; health probes poll once per second.
 The watcher syncs once per second. Getting-started allows eight seconds for
-startup, two seconds for hello, and two seconds for down; init and doctor have
-shorter display times. Sync allows three seconds for the final cat output.
+startup, two seconds for hello, and two seconds for down; its init and doctor
+steps have shorter display times. Sync allows three seconds for the final cat output.
 The sandbox allows two seconds for creation and three seconds each for stop
 and destroy. Status and list use 30ms typing and 250ms display pauses to keep
 the nominal visible duration under 20 seconds. The shell has a 2.5-second entry
