@@ -17,15 +17,14 @@ permissions:
 env:
   VHS_VERSION: '0.12.1'
   VHS_SHA256: 'acaefb840663123fb9cf4a211b5ca8d14bf248e30780a0a436fab7a675615f26'
-  TTYD_VERSION: '1.7.7'
-  TTYD_SHA256: 'e33a27501b10b96981335bcba938b1145c7f52551a343e72160f00ab71832b37'
+  # ttyd 1.7.4 and 1.7.7 crash with a segmentation fault on the windows-latest runner (the
+  # windows-2025 image when this was checked) as soon as a browser connects; 1.7.3 starts the
+  # shell. Check a newer release on the runner before moving to it (the README's "Updating
+  # the recording tools").
+  TTYD_VERSION: '1.7.3'
+  TTYD_SHA256: '0d85063074de5f4d1a12431463391a61e356132b03471a93f466f34d248262fc'
   FFMPEG_VERSION: '9.0.2'
   FFMPEG_SHA256: '60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba'
-  # Older ttyd releases the diagnostics compare against TTYD_VERSION (not used for recording).
-  TTYD_ALT1_VERSION: '1.7.4'
-  TTYD_ALT1_SHA256: '8d97b595d521715086195fc2738e85c523b01fdc33e469859dacd057314dd2e9'
-  TTYD_ALT2_VERSION: '1.7.3'
-  TTYD_ALT2_SHA256: '0d85063074de5f4d1a12431463391a61e356132b03471a93f466f34d248262fc'
 
 jobs:
   record:
@@ -114,26 +113,6 @@ jobs:
             "https://github.com/GyanD/codexffmpeg/releases/download/$($env:FFMPEG_VERSION)/$ffmpegName.zip" `
             'ffmpeg.zip' $env:FFMPEG_SHA256
 
-          # Older ttyd releases, used only by the diagnostics to compare with the pinned
-          # ttyd. A failed download must not stop the recording, so it only warns.
-          foreach ($alt in @(
-              @{ Version = $env:TTYD_ALT1_VERSION; Sha256 = $env:TTYD_ALT1_SHA256 },
-              @{ Version = $env:TTYD_ALT2_VERSION; Sha256 = $env:TTYD_ALT2_SHA256 })) {
-            try {
-              $altDir = Join-Path $tools "ttyd-alt/$($alt.Version)"
-              New-Item -ItemType Directory -Path $altDir | Out-Null
-              $altExe = Get-VerifiedDownload `
-                "https://github.com/tsl0922/ttyd/releases/download/$($alt.Version)/ttyd.win32.exe" `
-                "ttyd-$($alt.Version).exe" $alt.Sha256
-              Move-Item -LiteralPath $altExe -Destination (Join-Path $altDir 'ttyd.exe')
-            } catch {
-              # Never leave an unverified download in a directory on PATH.
-              Remove-Item -LiteralPath (Join-Path $tools "ttyd-$($alt.Version).exe") `
-                -Force -ErrorAction SilentlyContinue
-              Write-Warning "ttyd $($alt.Version) for the diagnostics was not installed: $_"
-            }
-          }
-
           Expand-Archive -LiteralPath $vhs -DestinationPath $tools
           Expand-Archive -LiteralPath $ffmpeg -DestinationPath $tools
           Add-Content -Path $env:GITHUB_PATH -Value @(
@@ -167,14 +146,20 @@ jobs:
               taskkill //F //T //IM "$image" > /dev/null 2>&1 || true
             done
           }
+          # What a failed take left running. No ttyd.exe while the browser is still there
+          # means ttyd died, as ttyd 1.7.4 and later did on this runner.
+          log_take_processes() {
+            local image
+            for image in ttyd.exe chrome.exe msedge.exe; do
+              printf '%s processes left: %s\n' "$image" \
+                "$(tasklist //NH //FI "IMAGENAME eq $image" 2> /dev/null | grep -ci "$image")"
+            done
+          }
           artifact="$(cygpath -u "$RUNNER_TEMP")/tapes"
           mkdir -p "$artifact/gifs" "$artifact/logs" C:/wip-demo/docs
 
-          # Diagnostics. On this runner ttyd 1.7.7 died with a segmentation fault as soon
-          # as a browser connected and it started the shell, so VHS waited for a terminal
-          # that was gone; the same ttyd binary works on a Windows 11 host. tools.log
-          # records the versions, then tries ttyd several ways, each with a headless
-          # Chrome screenshot of its page, and finally runs a minimal VHS take per shell.
+          # Diagnostics. tools.log records the VHS, ttyd and browser versions and runs a
+          # minimal VHS take per shell, so a broken recording setup shows before the takes.
           probe_dir="$(cygpath -u "$RUNNER_TEMP")/vhs-probe"
           mkdir -p "$probe_dir"
           {
@@ -190,131 +175,6 @@ jobs:
               else
                 printf 'browser: not found at %s\n' "$browser"
               fi
-            done
-
-            # Each variant: start ttyd with a PowerShell that first creates a marker file,
-            # wait for its port, hold the page open in headless Chrome for 10 seconds
-            # (ttyd stops the shell when the browser leaves, so a quick screenshot is too
-            # short for it to start), then report whether Chrome's WebSocket opened,
-            # whether the shell started (the marker exists), and whether ttyd still
-            # answers.
-            chrome='C:/Program Files/Google/Chrome/Application/chrome.exe'
-            alt_ttyd="$(cygpath -u "$RUNNER_TEMP")/recording-tools/ttyd-alt"
-            port=7681
-            for variant in direct new-console "$TTYD_ALT1_VERSION" "$TTYD_ALT2_VERSION"; do
-              [[ -f $chrome ]] || { printf 'ttyd checks skipped: %s not found\n' "$chrome"; break; }
-              port=$(( port + 1 ))
-              ttyd_log="$artifact/logs/ttyd-$variant.log"
-              marker="$probe_dir/shell-$variant.txt"
-              rm -f "$marker"
-              # The shell ttyd starts: PowerShell that creates the marker, then stays open.
-              shell_args=(powershell -NoLogo -NoExit -Command
-                Set-Content -Path "$(cygpath -w "$marker")" -Value started)
-              ttyd_pid=
-              ttyd_winpid=
-              case $variant in
-                direct)
-                  ttyd --port "$port" "${shell_args[@]}" > "$ttyd_log" 2>&1 &
-                  ttyd_pid=$!
-                  ;;
-                new-console)
-                  # A console of its own, in case ttyd needs one to start the shell. Its
-                  # output stays in that console, so this variant has no ttyd log.
-                  printf 'ttyd output stays in its own console for this variant\n' > "$ttyd_log"
-                  start_args="'--port','$port'"
-                  for arg in "${shell_args[@]}"; do start_args+=",'$arg'"; done
-                  # -PassThru prints the Windows process ID, kept to check its state later.
-                  ttyd_winpid=$(timeout 30 powershell -NoProfile -Command \
-                    "(Start-Process -FilePath '$(cygpath -w "$(command -v ttyd)")' -WindowStyle Hidden -PassThru -ArgumentList $start_args).Id" |
-                    tr -dc '0-9' || true)
-                  ;;
-                *)
-                  if [[ ! -x $alt_ttyd/$variant/ttyd.exe ]]; then
-                    printf 'ttyd-%s: not installed\n' "$variant"
-                    continue
-                  fi
-                  "$alt_ttyd/$variant/ttyd.exe" --port "$port" "${shell_args[@]}" > "$ttyd_log" 2>&1 &
-                  ttyd_pid=$!
-                  ;;
-              esac
-              http_status=000
-              for _ in 1 2 3 4 5 6 7 8 9 10; do
-                http_status=$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/" || true)
-                [[ $http_status == 200 ]] && break
-                sleep 1
-              done
-              if [[ $http_status != 200 ]]; then
-                taskkill //F //T //IM ttyd.exe > /dev/null 2>&1 || true
-                printf 'ttyd-%s: port %s not reachable (HTTP %s)\n' "$variant" "$port" "$http_status"
-                continue
-              fi
-              chrome_log="$artifact/logs/chrome-ttyd-$variant.log"
-              # Exit 124 is the expected end: the page was held until the timeout.
-              check_status=0
-              timeout --kill-after=5 10 "$chrome" --headless --no-first-run \
-                --no-default-browser-check --enable-logging=stderr --v=0 \
-                --remote-debugging-port=0 \
-                "--user-data-dir=$(cygpath -w "$probe_dir/profile-$variant")" \
-                "http://127.0.0.1:$port/" > /dev/null 2> "$chrome_log" || check_status=$?
-              taskkill //F //T //IM chrome.exe > /dev/null 2>&1 || true
-              sleep 3
-              # Alive means the port still answers after the browser left. A ttyd that
-              # died on its own reports its exit status (139 is a segmentation fault).
-              ttyd_alive=no
-              [[ $(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/" || true) == 200 ]] &&
-                ttyd_alive=yes
-              ttyd_exit=n/a
-              if [[ -n $ttyd_pid && $ttyd_alive == no ]]; then
-                if kill -0 "$ttyd_pid" 2> /dev/null; then
-                  # Still running but not answering: waiting for it would never end.
-                  ttyd_exit='none (hung)'
-                else
-                  ttyd_exit=0
-                  wait "$ttyd_pid" 2> /dev/null || ttyd_exit=$?
-                fi
-              elif [[ $variant == new-console && $ttyd_alive == no ]]; then
-                # Not a child of this shell, so only its presence can be read, not its
-                # exit status.
-                lookup_status=0
-                lookup=
-                [[ -n $ttyd_winpid ]] &&
-                  { lookup=$(tasklist //NH //FI "PID eq $ttyd_winpid" 2> /dev/null) || lookup_status=$?; }
-                if [[ -z $ttyd_winpid ]]; then
-                  ttyd_exit='unknown (no process id)'
-                elif (( lookup_status != 0 )); then
-                  ttyd_exit='unknown (process lookup failed)'
-                elif grep -qi 'ttyd.exe' <<< "$lookup"; then
-                  ttyd_exit='none (hung)'
-                else
-                  ttyd_exit='unknown (exited, not a child)'
-                fi
-              fi
-              taskkill //F //T //IM ttyd.exe > /dev/null 2>&1 || true
-              websocket=no
-              grep -q 'websocket connection opened' "$chrome_log" && websocket=yes
-              shell_started=no
-              [[ -f $marker ]] && shell_started=yes
-              # The verdict needs the browser to have reached the terminal. A ttyd that
-              # stops answering after that crashed; one still answering survived only if
-              # its shell started.
-              if [[ $websocket != yes ]]; then
-                verdict='untested (no WebSocket)'
-              elif [[ $ttyd_exit == 'none (hung)' ]]; then
-                verdict='stopped answering (process still running)'
-              elif [[ $ttyd_exit == 'unknown (no process id)' || $ttyd_exit == 'unknown (process lookup failed)' ]]; then
-                verdict='stopped answering (process state unknown)'
-              elif [[ $ttyd_alive != yes && $shell_started == yes ]]; then
-                verdict="crashed after the shell ran (exit $ttyd_exit)"
-              elif [[ $ttyd_alive != yes ]]; then
-                # No marker: the shell-start path was not verified before ttyd died.
-                verdict="crashed before the shell ran (exit $ttyd_exit)"
-              elif [[ $shell_started == yes ]]; then
-                verdict=survived
-              else
-                verdict='shell did not run'
-              fi
-              printf 'ttyd-%s: %s: chrome exit %s, websocket %s, shell started %s, ttyd alive after %s, ttyd exit %s\n' \
-                "$variant" "$verdict" "$check_status" "$websocket" "$shell_started" "$ttyd_alive" "$ttyd_exit"
             done
 
             for probe_shell in cmd powershell; do
@@ -337,11 +197,7 @@ jobs:
               probe_status=0
               (cd "$probe_dir" && timeout --kill-after=10 90 vhs "$probe_name.tape") \
                 > "$artifact/logs/$probe_name.log" 2>&1 || probe_status=$?
-              # Which browser VHS started (Chrome above is only checked on its own).
-              for image in chrome.exe msedge.exe; do
-                printf '%s browser processes left: %s %s\n' "$probe_name" "$image" \
-                  "$(tasklist //NH //FI "IMAGENAME eq $image" 2> /dev/null | grep -ci "$image")"
-              done
+              log_take_processes | sed "s/^/$probe_name: /"
               stop_take_processes
               probe_frames='no GIF'
               if [[ -s $probe_dir/$probe_name.gif ]]; then
@@ -355,9 +211,9 @@ jobs:
               printf '%s: exit %s, %s\n' "$probe_name" "$probe_status" "$probe_frames"
             done
           } > "$artifact/logs/tools.log" 2>&1 || true
-          # The budget starts after the diagnostics, about 13 minutes at worst: version
-          # checks (4 x 30 s), four ttyd variants (about 80 s each: port wait, Chrome,
-          # settle), and two VHS probes (100 s each) with their frame counts (60 s each).
+          # The budget starts after the diagnostics, about 8 minutes at worst: version
+          # checks (4 x 30 s) and two VHS probes (100 s each) with their frame counts
+          # (60 s each).
           deadline=$(( SECONDS + RECORD_BUDGET_SECONDS ))
           cp -R docs/tapes C:/wip-demo/docs/
           cd C:/wip-demo
@@ -396,6 +252,8 @@ jobs:
             timeout --kill-after=30 "$TAKE_TIMEOUT_SECONDS" \
               vhs "docs/tapes/$slug.tape" > "$vhs_log" 2>&1 || status=$?
             if (( status != 0 )); then
+              printf '\n' >> "$vhs_log"
+              log_take_processes >> "$vhs_log"
               stop_take_processes
               if (( status == 124 || status == 137 )); then
                 printf '\nStopped: the take exceeded its %s-second limit.\n' \
