@@ -11,7 +11,9 @@ on Windows 11 with WSLC 3.0.3.0 (the workflow uses ttyd 1.7.3; see
 wip 2.12.0; the security-scan take needs wip 2.12.1 or newer, because it
 declares `command:` on its sandboxes, which 2.12.0 rejects as an unsupported key.
 The `wip-init`, `wip-ps`, `wip-config`, and `wip-volume` takes were recorded with
-wip 2.14.0 and WSLC 3.0.5. Install the recording tools from the
+wip 2.14.0 and WSLC 3.0.5. The `wip-doctor` take was recorded by the
+**Record tapes** workflow (VHS 0.12.1, ttyd 1.7.3, FFmpeg 9.0.2, wip built from
+the recorded commit). Install the recording tools from the
 [VHS instructions](https://github.com/charmbracelet/vhs#installation),
 [ttyd releases](https://github.com/tsl0922/ttyd/releases), and
 [FFmpeg downloads](https://ffmpeg.org/download.html).
