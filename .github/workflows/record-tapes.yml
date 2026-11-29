@@ -197,6 +197,10 @@ jobs:
                 check_status=$?
               taskkill //F //T //IM chrome.exe > /dev/null 2>&1 || true
               check_result="exit $check_status, $(wc -c < "$probe_dir/chrome-$check.out") bytes of output"
+              if [[ -s $probe_dir/chrome-$check.out ]]; then
+                # The DOM a check printed, partial output of a timed-out one included.
+                cp "$probe_dir/chrome-$check.out" "$artifact/logs/chrome-$check.out.html"
+              fi
               # Chrome also exits 0 on its own error page, so look for ttyd's terminal.
               if [[ $check == ttyd-dom ]]; then
                 if grep -qi 'xterm' "$probe_dir/chrome-$check.out"; then
