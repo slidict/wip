@@ -263,8 +263,13 @@ jobs:
                 ttyd_alive=yes
               ttyd_exit=n/a
               if [[ -n $ttyd_pid && $ttyd_alive == no ]]; then
-                ttyd_exit=0
-                wait "$ttyd_pid" 2> /dev/null || ttyd_exit=$?
+                if kill -0 "$ttyd_pid" 2> /dev/null; then
+                  # Still running but not answering: waiting for it would never end.
+                  ttyd_exit='none (hung)'
+                else
+                  ttyd_exit=0
+                  wait "$ttyd_pid" 2> /dev/null || ttyd_exit=$?
+                fi
               fi
               taskkill //F //T //IM ttyd.exe > /dev/null 2>&1 || true
               websocket=no
@@ -276,8 +281,13 @@ jobs:
               # its shell started.
               if [[ $websocket != yes ]]; then
                 verdict='untested (no WebSocket)'
+              elif [[ $ttyd_exit == 'none (hung)' ]]; then
+                verdict='stopped answering (process still running)'
+              elif [[ $ttyd_alive != yes && $shell_started == yes ]]; then
+                verdict="crashed after the shell ran (exit $ttyd_exit)"
               elif [[ $ttyd_alive != yes ]]; then
-                verdict="crashed (exit $ttyd_exit)"
+                # No marker: the shell-start path was not verified before ttyd died.
+                verdict="crashed before the shell ran (exit $ttyd_exit)"
               elif [[ $shell_started == yes ]]; then
                 verdict=survived
               else
