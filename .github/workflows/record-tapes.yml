@@ -156,6 +156,32 @@ jobs:
             curl -sS --max-time 10 -o /dev/null -w 'ttyd HTTP status: %{http_code}\n' http://127.0.0.1:7681/ || true
             kill "$ttyd_pid" 2> /dev/null || true
             taskkill //F //IM ttyd.exe > /dev/null 2>&1 || true
+
+            # The browser VHS drives, and two tiny takes that tell a hang in the
+            # browser (both stop) from one in PowerShell (only powershell stops).
+            chrome='C:/Program Files/Google/Chrome/Application/chrome.exe'
+            if [[ -f $chrome ]]; then
+              printf 'chrome: %s\n' "$chrome"
+              powershell -NoProfile -Command \
+                "(Get-Item -LiteralPath '$chrome').VersionInfo.ProductVersion" || true
+            else
+              printf 'chrome: not found at %s\n' "$chrome"
+            fi
+            probe="$(cygpath -u "$RUNNER_TEMP")/vhs-probe"
+            mkdir -p "$probe"
+            for probe_shell in cmd powershell; do
+              printf '%s\n' \
+                "Output probe-$probe_shell.gif" \
+                "Set Shell \"$probe_shell\"" \
+                'Set Width 600' 'Set Height 300' \
+                'Type "echo probe"' 'Enter' 'Sleep 1s' > "$probe/probe-$probe_shell.tape"
+              probe_status=0
+              (cd "$probe" && timeout --kill-after=10 120 vhs "probe-$probe_shell.tape") \
+                > "$artifact/logs/probe-$probe_shell.log" 2>&1 || probe_status=$?
+              stop_take_processes
+              printf 'probe %s: exit %s, GIF %s\n' "$probe_shell" "$probe_status" \
+                "$([[ -s $probe/probe-$probe_shell.gif ]] && echo written || echo missing)"
+            done
           } > "$artifact/logs/tools.log" 2>&1 || true
           cp -R docs/tapes C:/wip-demo/docs/
           cd C:/wip-demo

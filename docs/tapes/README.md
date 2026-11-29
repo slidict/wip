@@ -43,8 +43,9 @@ fewer than three distinct images (counted by frame hash, so a blinking cursor al
 A hung step fails its take instead of the whole job: preparation stops after
 20 minutes and VHS after 10 (`prepare timed out`, `vhs timed out` in the job
 summary), and takes not started within 70 minutes are listed as
-`skipped: budget`. `logs/tools.log` records the VHS and ttyd versions and
-whether ttyd serves its page on the runner.
+`skipped: budget`. `logs/tools.log` records the VHS, ttyd and Chrome versions,
+whether ttyd serves its page on the runner, and whether a minimal `cmd` and
+PowerShell take finish (their logs are `logs/probe-*.log`).
 
 ### Updating the recording tools
 
