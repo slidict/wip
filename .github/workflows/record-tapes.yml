@@ -127,19 +127,18 @@ jobs:
           # ends can take up to PREPARE + TAKE + 60 seconds more.
           PREPARE_TIMEOUT_SECONDS: '1200'
           TAKE_TIMEOUT_SECONDS: '600'
-          RECORD_BUDGET_SECONDS: '4200'
+          RECORD_BUDGET_SECONDS: '3900'
         run: |
           for tool in wip wslc vhs ttyd ffmpeg timeout; do
             command -v "$tool"
           done
           # Windows also ships a timeout.exe that takes other arguments; require GNU timeout.
           timeout --version | head -n 1 | grep -q 'GNU coreutils'
-          deadline=$(( SECONDS + RECORD_BUDGET_SECONDS ))
 
           # Stops what a failed take can leave running: VHS, its ttyd and browser, its FFmpeg.
           stop_take_processes() {
             local image
-            for image in vhs.exe ttyd.exe chrome.exe ffmpeg.exe; do
+            for image in vhs.exe ttyd.exe chrome.exe msedge.exe ffmpeg.exe; do
               taskkill //F //T //IM "$image" > /dev/null 2>&1 || true
             done
           }
@@ -148,15 +147,64 @@ jobs:
 
           # Diagnostics for VHS: its version, and whether ttyd serves its page on this runner.
           {
-            vhs --version
-            ttyd --version
+            timeout 30 vhs --version || true
+            timeout 30 ttyd --version || true
             ttyd --port 7681 powershell -NoLogo &
             ttyd_pid=$!
             sleep 5
             curl -sS --max-time 10 -o /dev/null -w 'ttyd HTTP status: %{http_code}\n' http://127.0.0.1:7681/ || true
             kill "$ttyd_pid" 2> /dev/null || true
             taskkill //F //IM ttyd.exe > /dev/null 2>&1 || true
+
+            # The browsers VHS may drive, and two tiny takes that tell a hang in the
+            # browser (neither probe finishes) from one in PowerShell (only cmd finishes).
+            for browser in \
+              'C:/Program Files/Google/Chrome/Application/chrome.exe' \
+              'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'; do
+              if [[ -f $browser ]]; then
+                printf 'browser: %s ' "$browser"
+                timeout 30 powershell -NoProfile -Command \
+                  "(Get-Item -LiteralPath '$browser').VersionInfo.ProductVersion" || echo
+              else
+                printf 'browser: not found at %s\n' "$browser"
+              fi
+            done
+            probe="$(cygpath -u "$RUNNER_TEMP")/vhs-probe"
+            mkdir -p "$probe"
+            for probe_shell in cmd powershell; do
+              # Same size, font and theme as the real takes; PowerShell also gets their
+              # hidden prompt setup, so a pass here means a real take's setup works.
+              {
+                printf '%s\n' \
+                  "Output probe-$probe_shell.gif" \
+                  "Set Shell \"$probe_shell\"" \
+                  'Set FontSize 18' 'Set Width 1200' 'Set Height 680' \
+                  'Set Theme "Dracula"' 'Set Padding 20'
+                if [[ $probe_shell == powershell ]]; then
+                  printf '%s\n' 'Hide' \
+                    "Type@0ms \"function global:prompt { '\$ ' }; Clear-Host\"" \
+                    'Enter' 'Sleep 500ms' 'Show'
+                fi
+                printf '%s\n' 'Type "echo probe"' 'Enter' 'Sleep 1s'
+              } > "$probe/probe-$probe_shell.tape"
+              probe_status=0
+              (cd "$probe" && timeout --kill-after=10 120 vhs "probe-$probe_shell.tape") \
+                > "$artifact/logs/probe-$probe_shell.log" 2>&1 || probe_status=$?
+              stop_take_processes
+              probe_frames='no GIF'
+              if [[ -s $probe/probe-$probe_shell.gif ]]; then
+                # Kept with the logs, not the tape GIFs, and counted like a real take
+                # so a blank recording does not read as a pass.
+                cp "$probe/probe-$probe_shell.gif" "$artifact/logs/"
+                probe_frames="$(timeout 60 ffmpeg -hide_banner -loglevel error \
+                  -i "$probe/probe-$probe_shell.gif" -f framehash -hash md5 - 2> /dev/null |
+                  awk -F', *' '!/^#/ && NF >= 6 { print $NF }' | sort -u | wc -l) distinct images"
+              fi
+              printf 'probe %s: exit %s, %s\n' "$probe_shell" "$probe_status" "$probe_frames"
+            done
           } > "$artifact/logs/tools.log" 2>&1 || true
+          # The budget starts after the diagnostics, which can take about five minutes.
+          deadline=$(( SECONDS + RECORD_BUDGET_SECONDS ))
           cp -R docs/tapes C:/wip-demo/docs/
           cd C:/wip-demo
           touch .wip-tapes-recording
