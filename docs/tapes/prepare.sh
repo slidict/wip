@@ -2,7 +2,7 @@
 # Run in a disposable recording directory containing docs/tapes.
 set -euo pipefail
 slug=${1:?Usage: bash docs/tapes/prepare.sh SLUG}
-slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor)
+slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch)
 if [[ $slug == --list ]]; then
   printf '%s\n' "${slugs[@]}"
   exit 0
@@ -49,8 +49,9 @@ cp recording.yml wip.yml
 printf '%s\n' "$network" > context/payload/take.txt
 case "$slug" in
   getting-started) mv wip.yml starter.yml ;;
-  wip-shell|wip-logs|wip-sync|wip-ps) wip up -d ;;
-  wip-init|wip-config|wip-volume|wip-doctor)
+  wip-shell|wip-logs|wip-sync|wip-ps|wip-stop|wip-restart|wip-down|wip-exec|wip-dispatch) wip up -d ;;
+  # wip-run starts with no container running but keeps the source volume warmup mirrored into.
+  wip-init|wip-config|wip-volume|wip-doctor|wip-version|wip-help|wip-manual)
     # These takes need no stack. Remove the source volume created during warmup.
     wslc volume remove wip-tapes-src || true
     ;;
