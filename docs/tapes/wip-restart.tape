@@ -20,7 +20,7 @@ Show
 # Restart stops both containers first, each waiting for the stop timeout.
 Type "wip restart"
 Enter
-Sleep 30s
+Sleep 24s
 
 Type "wip ps"
 Enter

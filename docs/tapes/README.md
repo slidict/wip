@@ -52,8 +52,10 @@ A hung step fails its take instead of the whole job: preparation stops after
 summary), and takes not started within 55 minutes of the recording start are listed as
 `skipped: budget`. `logs/tools.log` records the VHS, ttyd and browser versions
 and whether minimal `cmd` and PowerShell takes finish (`logs/probe-*`).
-Recording all slugs in one run can fail partway: the runner lost its connection, and later
-takes started PowerShell with broken arguments, giving blank GIFs. Record a few slugs per run.
+An empty `tapes` input records all twenty-two slugs in one job, including the long stop
+and restart takes. Such a run has failed partway (the runner lost its connection, and
+later takes started PowerShell with broken arguments, giving blank GIFs) and can also
+reach the 55-minute budget. Enter a few slugs per run instead of leaving the input empty.
 
 ### Updating the recording tools
 
@@ -161,7 +163,8 @@ bash docs/tapes/prepare.sh wip-dispatch
 vhs docs/tapes/wip-dispatch.tape
 ```
 
-Or generate all twenty-two sequentially, stopping on failure:
+Or generate all twenty-two sequentially on the recording host, stopping on failure. This
+local loop has no time budget, and the workflow's per-run advice above does not apply to it:
 
 ```bash
 for slug in getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch; do
@@ -182,8 +185,12 @@ it does for init, config, volume, and doctor. The init take enters a
 fresh subdirectory, writes the generic starter, and highlights its opening lines.
 Reserve the `wip-init.XXXXXX` temporary directory pattern for this take. Preparation
 cleans up earlier generated starters under that pattern. The config take shows the
-effective fixture. The help take prints `wip help`, then `wip sync --help`: `wip help`
-takes no command name without `--ai`, so per-command flags come from `<command> --help`.
+effective fixture. The help take prints the opening of `wip help` through `Select-Object -First 22`: the
+full help is taller than the terminal, and the typed line would scroll off. Its hidden
+setup sets the console output encoding to UTF-8 so Windows PowerShell 5.1 keeps wip's
+non-ASCII characters, such as the em dash in the `restart` description, instead of
+replacing them. The other new takes print only ASCII. `wip help` takes no command name
+without `--ai`; per-command flags come from `<command> --help`.
 The manual take downloads the wiki over HTTPS. Its hidden setup defines a `wip` function
 that runs the real executable with stderr merged and rewrites the account's
 `$env:LOCALAPPDATA` to `%LOCALAPPDATA%`, so the visible command is just `wip manual` and
@@ -230,14 +237,15 @@ unrelated networks. The command follows the
 
 Before accepting the new takes, confirm init displays the generated starter, ps shows both
 running containers, config shows the effective fixture, volume ends at `not found`,
-and doctor shows no `[FAIL]` line. For the newer takes, confirm version shows
-`wip <version>` followed by the WSLC version, help ends with the `wip sync --help` options,
+and doctor shows no `[FAIL]` line. Doctor's `[WARN]` about the local AI server is
+expected where no Ollama or LM Studio server runs, as on the workflow runner. For the newer takes, confirm version shows
+`wip <version>` followed by the WSLC version, help shows the typed `wip help` line, the description, usage, options, and the start of
+the command list,
 manual ends with `downloaded N manual page(s) to %LOCALAPPDATA%\wip\manual`, stop ends
 with `wip ps` showing both containers `exited`, restart ends with both `running`, down
 ends with both `not found`, exec prints `message.txt` and then `original`, run shows
 `not found` for both containers and then `original`, and dispatch prints
-`hello from the container` twice. Its `[WARN]` about the local AI server is
-expected where no Ollama or LM Studio server runs, as on the workflow runner.
+`hello from the container` twice.
 
 ## Retake after a behavior change
 
@@ -257,7 +265,7 @@ expected where no Ollama or LM Studio server runs, as on the workflow runner.
 | wip-volume | wip volume | create, status, destroy, status |
 | wip-doctor | wip doctor | fixture diagnostics, ending with the local AI server warning |
 | wip-version | wip version | wip and WSLC versions |
-| wip-help | wip help | top-level help, then wip sync --help |
+| wip-help | wip help | opening of the top-level help |
 | wip-manual | wip manual | wiki download with the cache path shown as %LOCALAPPDATA% |
 | wip-stop | wip stop | stop the running stack, then ps shows exited |
 | wip-restart | wip restart | restart the running stack, then ps shows running |
@@ -305,9 +313,10 @@ the nominal visible duration under 20 seconds. The shell has a 2.5-second entry
 pause. These fixed `Sleep` budgets, without `Wait`, still need verification on
 the recording host for the revised shell and sandbox takes.
 Stop and restart run longer: each fixture container runs a shell or `sleep` as PID 1,
-which ignores SIGTERM, so `wslc stop` waits for its timeout once per container. Their
-24- and 30-second pauses, and the manual take's 25 seconds for the download, are estimates
-to check on the first recording.
+which ignores SIGTERM, so `wslc stop` waits for its timeout once per container. In the
+first workflow recording, restart finished at about 21.5 seconds and the manual download
+at about 9.4 seconds; their pauses are 24 and 12 seconds, a little margin for a slower
+runner. Stop's 24-second pause covered its run in that recording.
 Preview each GIF: increase its `Sleep` if a command is unfinished, and reduce
 idle time if needed to aim for 20 seconds. A longer host operation takes
 precedence over the duration target; never hide an unfinished command.

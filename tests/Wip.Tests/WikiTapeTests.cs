@@ -90,6 +90,8 @@ public class WikiTapeTests
 
         Assert.Contains("function global:wip", hidden);
         Assert.Contains("-CommandType Application", hidden);
+        Assert.Contains("2>&1", hidden);
+        Assert.Contains("-replace [regex]::Escape($env:LOCALAPPDATA)", hidden);
         Assert.Contains("%LOCALAPPDATA%", hidden);
         Assert.Equal(
             ["Type \"wip manual\""],

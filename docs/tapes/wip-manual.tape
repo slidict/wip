@@ -24,4 +24,4 @@ Show
 
 Type "wip manual"
 Enter
-Sleep 25s
+Sleep 12s
