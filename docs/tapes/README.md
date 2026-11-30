@@ -181,9 +181,10 @@ Reserve the `wip-init.XXXXXX` temporary directory pattern for this take. Prepara
 cleans up earlier generated starters under that pattern. The config take shows the
 effective fixture. The help take prints `wip help`, then `wip sync --help`: `wip help`
 takes no command name without `--ai`, so per-command flags come from `<command> --help`.
-The manual take downloads the wiki over HTTPS and rewrites the account's
-`$env:LOCALAPPDATA` to `%LOCALAPPDATA%` in the visible command, so the cache path does not
-show the account name. Stop, restart, and down each run `wip ps` afterwards so the state
+The manual take downloads the wiki over HTTPS. Its hidden setup defines a `wip` function
+that runs the real executable with stderr merged and rewrites the account's
+`$env:LOCALAPPDATA` to `%LOCALAPPDATA%`, so the visible command is just `wip manual` and
+the cache path does not show the account name. Stop, restart, and down each run `wip ps` afterwards so the state
 change is visible. The volume take uses the existing `scratch` declaration and shows
 its status again after removing it.
 The security-scan take appends an internal `scan` network plus `target` and

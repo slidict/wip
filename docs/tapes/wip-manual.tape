@@ -12,12 +12,16 @@ Set Padding 20
 Set TypingSpeed 60ms
 
 Hide
+# The cache path is under the account's local app data. This hidden wrapper runs the real
+# executable, merges stderr, and shows that path as %LOCALAPPDATA%, so the visible command
+# stays `wip manual`. [string] turns a Windows PowerShell 5.1 stderr ErrorRecord into its text.
+Type@0ms "function global:wip { $exe = (Get-Command -Name wip -CommandType Application | Select-Object -First 1).Source; & $exe @args 2>&1 | ForEach-Object { [string]$_ -replace [regex]::Escape($env:LOCALAPPDATA), '%LOCALAPPDATA%' } }"
+Enter
 Type@0ms "function global:prompt { '$ ' }; Clear-Host"
 Enter
 Sleep 500ms
 Show
 
-# The cache path is under the account's local app data; show it as %LOCALAPPDATA%.
-Type "(wip manual 2>&1) -replace [regex]::Escape($env:LOCALAPPDATA), '%LOCALAPPDATA%'"
+Type "wip manual"
 Enter
 Sleep 25s

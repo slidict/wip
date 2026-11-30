@@ -111,6 +111,27 @@ public class WikiTapeTests
             $"docs/tapes/{slug}.gif exists: remove {slug} from WikiTapeTests.AwaitingRecording.");
     }
 
+    /// <summary>
+    /// The manual take masks the account's cache path in its hidden setup, so the GIF shows
+    /// only the command a reader would type.
+    /// </summary>
+    [Fact]
+    public void ManualTakeMasksTheCachePathOutOfSight()
+    {
+        var tape = ReadTape("wip-manual");
+        var show = tape.LastIndexOf("\nShow\n", StringComparison.Ordinal);
+        Assert.True(show >= 0, "docs/tapes/wip-manual.tape has no Show line");
+        var hidden = tape[..show];
+        var visible = tape[show..];
+
+        Assert.Contains("function global:wip", hidden);
+        Assert.Contains("-CommandType Application", hidden);
+        Assert.Contains("%LOCALAPPDATA%", hidden);
+        Assert.Equal(
+            ["Type \"wip manual\""],
+            Regex.Matches(visible, "^Type.*$", RegexOptions.Multiline).Select(match => match.Value));
+    }
+
     [Fact]
     public void RecordedGifsAreNotIgnored()
     {
