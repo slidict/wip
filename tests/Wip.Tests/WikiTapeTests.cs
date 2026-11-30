@@ -15,6 +15,8 @@ public class WikiTapeTests
     [
         "getting-started", "wip-up", "wip-build", "wip-shell", "wip-logs", "wip-sync", "wip-sandbox", "wip-security-scan",
         "wip-init", "wip-ps", "wip-config", "wip-volume", "wip-doctor",
+        "wip-version", "wip-help", "wip-manual", "wip-stop", "wip-restart", "wip-down", "wip-exec", "wip-run",
+        "wip-dispatch",
     ];
 
     // Settings the tapes share with docs/demo.tape so every recording looks the same.
@@ -71,6 +73,29 @@ public class WikiTapeTests
     {
         var path = Path.Combine(TapesDirectory, $"{slug}.gif");
         Assert.True(File.Exists(path), $"Missing recorded GIF: docs/tapes/{slug}.gif");
+    }
+
+    /// <summary>
+    /// The manual take masks the account's cache path in its hidden setup, so the GIF shows
+    /// only the command a reader would type.
+    /// </summary>
+    [Fact]
+    public void ManualTakeMasksTheCachePathOutOfSight()
+    {
+        var tape = ReadTape("wip-manual");
+        var show = tape.LastIndexOf("\nShow\n", StringComparison.Ordinal);
+        Assert.True(show >= 0, "docs/tapes/wip-manual.tape has no Show line");
+        var hidden = tape[..show];
+        var visible = tape[show..];
+
+        Assert.Contains("function global:wip", hidden);
+        Assert.Contains("-CommandType Application", hidden);
+        Assert.Contains("2>&1", hidden);
+        Assert.Contains("-replace [regex]::Escape($env:LOCALAPPDATA)", hidden);
+        Assert.Contains("%LOCALAPPDATA%", hidden);
+        Assert.Equal(
+            ["Type \"wip manual\""],
+            Regex.Matches(visible, "^Type.*$", RegexOptions.Multiline).Select(match => match.Value));
     }
 
     [Fact]

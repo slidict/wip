@@ -1,6 +1,6 @@
 # Wiki terminal recordings
 
-These thirteen VHS tapes record real commands in PowerShell with a shared fixture.
+These twenty-two VHS tapes record real commands in PowerShell with a shared fixture.
 The GIFs are recorded on a Windows host and committed next to their tapes.
 
 ## Tools
@@ -13,7 +13,11 @@ declares `command:` on its sandboxes, which 2.12.0 rejects as an unsupported key
 The `wip-init`, `wip-ps`, `wip-config`, and `wip-volume` takes were recorded with
 wip 2.14.0 and WSLC 3.0.5. The `wip-doctor` take was recorded by the
 **Record tapes** workflow with wip 2.15.0 built from the recorded commit
-(VHS 0.12.1, ttyd 1.7.3, FFmpeg 9.0.2). Install the recording tools from the
+(VHS 0.12.1, ttyd 1.7.3, FFmpeg 9.0.2). The `wip-version`, `wip-help`,
+`wip-manual`, `wip-stop`, `wip-restart`, `wip-down`, `wip-exec`, `wip-run`,
+and `wip-dispatch` takes were also recorded by the **Record tapes** workflow
+with wip 2.15.0 built from the recorded commit (VHS 0.12.1, ttyd 1.7.3,
+FFmpeg 9.0.2). Install the recording tools from the
 [VHS instructions](https://github.com/charmbracelet/vhs#installation),
 [ttyd releases](https://github.com/tsl0922/ttyd/releases), and
 [FFmpeg downloads](https://ffmpeg.org/download.html).
@@ -48,6 +52,10 @@ A hung step fails its take instead of the whole job: preparation stops after
 summary), and takes not started within 55 minutes of the recording start are listed as
 `skipped: budget`. `logs/tools.log` records the VHS, ttyd and browser versions
 and whether minimal `cmd` and PowerShell takes finish (`logs/probe-*`).
+An empty `tapes` input records all twenty-two slugs in one job, including the long stop
+and restart takes. Such a run has failed partway (the runner lost its connection, and
+later takes started PowerShell with broken arguments, giving blank GIFs) and can also
+reach the 55-minute budget. Enter a few slugs per run instead of leaving the input empty.
 
 ### Updating the recording tools
 
@@ -135,12 +143,31 @@ bash docs/tapes/prepare.sh wip-volume
 vhs docs/tapes/wip-volume.tape
 bash docs/tapes/prepare.sh wip-doctor
 vhs docs/tapes/wip-doctor.tape
+bash docs/tapes/prepare.sh wip-version
+vhs docs/tapes/wip-version.tape
+bash docs/tapes/prepare.sh wip-help
+vhs docs/tapes/wip-help.tape
+bash docs/tapes/prepare.sh wip-manual
+vhs docs/tapes/wip-manual.tape
+bash docs/tapes/prepare.sh wip-stop
+vhs docs/tapes/wip-stop.tape
+bash docs/tapes/prepare.sh wip-restart
+vhs docs/tapes/wip-restart.tape
+bash docs/tapes/prepare.sh wip-down
+vhs docs/tapes/wip-down.tape
+bash docs/tapes/prepare.sh wip-exec
+vhs docs/tapes/wip-exec.tape
+bash docs/tapes/prepare.sh wip-run
+vhs docs/tapes/wip-run.tape
+bash docs/tapes/prepare.sh wip-dispatch
+vhs docs/tapes/wip-dispatch.tape
 ```
 
-Or generate all thirteen sequentially, stopping on failure:
+Or generate all twenty-two sequentially on the recording host, stopping on failure. This
+local loop has no time budget, and the workflow's per-run advice above does not apply to it:
 
 ```bash
-for slug in getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor; do
+for slug in getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch; do
   bash docs/tapes/prepare.sh "$slug" || break
   vhs "docs/tapes/$slug.tape" || break
 done
@@ -149,12 +176,26 @@ done
 The getting-started take begins without `wip.yml`. After showing `wip init`,
 it installs `recording.yml` while hidden: the generated starter contains a
 placeholder image and must be customized before use. Other tapes start with
-the fixture installed in the recording directory. Shell, logs, sync, and ps start with the app
-already running. The next preparation tears down that stack. The init take enters a
+the fixture installed in the recording directory. Shell, logs, sync, ps, stop, restart,
+down, exec, and dispatch start with the app and its sidecar already running. The next
+preparation tears down that stack. Run starts with no container running but keeps the
+source volume that warmup mirrored, so its fresh container reads `/app/message.txt`.
+Version, help, and manual need no stack, and preparation removes the warmup volume as
+it does for init, config, volume, and doctor. The init take enters a
 fresh subdirectory, writes the generic starter, and highlights its opening lines.
 Reserve the `wip-init.XXXXXX` temporary directory pattern for this take. Preparation
 cleans up earlier generated starters under that pattern. The config take shows the
-effective fixture. The volume take uses the existing `scratch` declaration and shows
+effective fixture. The help take prints the opening of `wip help` through `Select-Object -First 22`: the
+full help is taller than the terminal, and the typed line would scroll off. Its hidden
+setup sets the console output encoding to UTF-8 so Windows PowerShell 5.1 keeps wip's
+non-ASCII characters, such as the em dash in the `restart` description, instead of
+replacing them. The other new takes print only ASCII. `wip help` takes no command name
+without `--ai`; per-command flags come from `<command> --help`.
+The manual take downloads the wiki over HTTPS. Its hidden setup defines a `wip` function
+that runs the real executable with stderr merged and rewrites the account's
+`$env:LOCALAPPDATA` to `%LOCALAPPDATA%`, so the visible command is just `wip manual` and
+the cache path does not show the account name. Stop, restart, and down each run `wip ps` afterwards so the state
+change is visible. The volume take uses the existing `scratch` declaration and shows
 its status again after removing it.
 The security-scan take appends an internal `scan` network plus `target` and
 `scanner` sandboxes using the digest-pinned ZAP image, warms the image by
@@ -196,8 +237,15 @@ unrelated networks. The command follows the
 
 Before accepting the new takes, confirm init displays the generated starter, ps shows both
 running containers, config shows the effective fixture, volume ends at `not found`,
-and doctor shows no `[FAIL]` line. Its `[WARN]` about the local AI server is
-expected where no Ollama or LM Studio server runs, as on the workflow runner.
+and doctor shows no `[FAIL]` line. Doctor's `[WARN]` about the local AI server is
+expected where no Ollama or LM Studio server runs, as on the workflow runner. For the newer takes, confirm version shows
+`wip <version>` followed by the WSLC version, help shows the typed `wip help` line, the description, usage, options, and the start of
+the command list,
+manual ends with `downloaded N manual page(s) to %LOCALAPPDATA%\wip\manual`, stop ends
+with `wip ps` showing both containers `exited`, restart ends with both `running`, down
+ends with both `not found`, exec prints `message.txt` and then `original`, run shows
+`not found` for both containers and then `original`, and dispatch prints
+`hello from the container` twice.
 
 ## Retake after a behavior change
 
@@ -216,6 +264,15 @@ expected where no Ollama or LM Studio server runs, as on the workflow runner.
 | wip-config | wip config | effective fixture configuration |
 | wip-volume | wip volume | create, status, destroy, status |
 | wip-doctor | wip doctor | fixture diagnostics, ending with the local AI server warning |
+| wip-version | wip version | wip and WSLC versions |
+| wip-help | wip help | opening of the top-level help |
+| wip-manual | wip manual | wiki download with the cache path shown as %LOCALAPPDATA% |
+| wip-stop | wip stop | stop the running stack, then ps shows exited |
+| wip-restart | wip restart | restart the running stack, then ps shows running |
+| wip-down | wip down | remove the running stack, then ps shows not found |
+| wip-exec | wip exec | ls and cat /app/message.txt in the running app |
+| wip-run | wip run | ps with nothing running, then cat /app/message.txt in a fresh container |
+| wip-dispatch | wip dispatch | dispatch hello, then the same interaction as wip hello |
 
 When a command or output changes, edit the corresponding tape in this table.
 Check flags in `src/Wip.Cli/Program.cs` and behavior in
@@ -255,6 +312,12 @@ and destroy. Status and list use 30ms typing and 250ms display pauses to keep
 the nominal visible duration under 20 seconds. The shell has a 2.5-second entry
 pause. These fixed `Sleep` budgets, without `Wait`, still need verification on
 the recording host for the revised shell and sandbox takes.
+Stop and restart run longer: each fixture container runs a shell or `sleep` as PID 1,
+which ignores SIGTERM, so `wslc stop` waits for its timeout once per container. In the
+first workflow recording, restart finished at about 21.5 seconds and the manual download
+at about 9.4 seconds; their pauses are 24 and 12 seconds, a little margin for a slower
+runner. With those pauses, the re-recorded manual GIF ends at about 12 seconds and the
+restart GIF at about 27 seconds. Stop's 24-second pause covered its run in the first recording.
 Preview each GIF: increase its `Sleep` if a command is unfinished, and reduce
 idle time if needed to aim for 20 seconds. A longer host operation takes
 precedence over the duration target; never hide an unfinished command.
