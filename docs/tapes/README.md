@@ -15,8 +15,9 @@ wip 2.14.0 and WSLC 3.0.5. The `wip-doctor` take was recorded by the
 **Record tapes** workflow with wip 2.15.0 built from the recorded commit
 (VHS 0.12.1, ttyd 1.7.3, FFmpeg 9.0.2). The `wip-version`, `wip-help`,
 `wip-manual`, `wip-stop`, `wip-restart`, `wip-down`, `wip-exec`, `wip-run`,
-and `wip-dispatch` tapes have not been recorded yet; record them with the
-**Record tapes** workflow. Install the recording tools from the
+and `wip-dispatch` takes were also recorded by the **Record tapes** workflow
+with wip 2.15.0 built from the recorded commit (VHS 0.12.1, ttyd 1.7.3,
+FFmpeg 9.0.2). Install the recording tools from the
 [VHS instructions](https://github.com/charmbracelet/vhs#installation),
 [ttyd releases](https://github.com/tsl0922/ttyd/releases), and
 [FFmpeg downloads](https://ffmpeg.org/download.html).
@@ -51,6 +52,8 @@ A hung step fails its take instead of the whole job: preparation stops after
 summary), and takes not started within 55 minutes of the recording start are listed as
 `skipped: budget`. `logs/tools.log` records the VHS, ttyd and browser versions
 and whether minimal `cmd` and PowerShell takes finish (`logs/probe-*`).
+Recording all slugs in one run can fail partway: the runner lost its connection, and later
+takes started PowerShell with broken arguments, giving blank GIFs. Record a few slugs per run.
 
 ### Updating the recording tools
 
@@ -200,9 +203,7 @@ reads `/app/message.txt` inside the container after Ctrl-C to show the result.
 
 Outputs are `docs/tapes/<slug>.gif` in the recording directory. After inspecting
 them, copy the GIFs into the checkout's `docs/tapes/` and commit them with
-any changed source assets. When a GIF is the first recording of its tape, remove its
-slug from `AwaitingRecording` in `tests/Wip.Tests/WikiTapeTests.cs` in the same commit;
-the tests fail while a recorded slug is still listed there. Wiki pages reference the committed GIFs through
+any changed source assets. Wiki pages reference the committed GIFs through
 `raw.githubusercontent.com`; after the commit reaches main, use:
 
 `![wip up demo](https://raw.githubusercontent.com/slidict/wip/main/docs/tapes/wip-up.gif)`

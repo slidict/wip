@@ -19,17 +19,6 @@ public class WikiTapeTests
         "wip-dispatch",
     ];
 
-    /// <summary>
-    /// Tapes added before their first recording. The GIFs come from the Record tapes workflow
-    /// on a Windows host, so these are exempt from the shipped-GIF check until then. Remove a
-    /// slug here in the commit that adds its GIF: a stale entry would hide a missing GIF later.
-    /// </summary>
-    public static readonly string[] AwaitingRecording =
-    [
-        "wip-version", "wip-help", "wip-manual", "wip-stop", "wip-restart", "wip-down", "wip-exec", "wip-run",
-        "wip-dispatch",
-    ];
-
     // Settings the tapes share with docs/demo.tape so every recording looks the same.
     private static readonly string[] SharedSettings =
     [
@@ -50,11 +39,6 @@ public class WikiTapeTests
     private static string TapesDirectory { get; } = FindTapesDirectory();
 
     public static IEnumerable<object[]> SlugCases => Slugs.Select(slug => new object[] { slug });
-
-    public static IEnumerable<object[]> RecordedSlugCases =>
-        Slugs.Except(AwaitingRecording).Select(slug => new object[] { slug });
-
-    public static IEnumerable<object[]> AwaitingRecordingCases => AwaitingRecording.Select(slug => new object[] { slug });
 
     public static IEnumerable<object[]> PublicFileCases =>
         Directory.EnumerateFiles(TapesDirectory)
@@ -84,31 +68,11 @@ public class WikiTapeTests
     /// missing recording is a broken image on a published page, not a local inconvenience.
     /// </summary>
     [Theory]
-    [MemberData(nameof(RecordedSlugCases))]
+    [MemberData(nameof(SlugCases))]
     public void TapeShipsItsRecordedGif(string slug)
     {
         var path = Path.Combine(TapesDirectory, $"{slug}.gif");
         Assert.True(File.Exists(path), $"Missing recorded GIF: docs/tapes/{slug}.gif");
-    }
-
-    [Fact]
-    public void AwaitingRecordingNamesOnlyShippedTapes()
-    {
-        Assert.Subset(Slugs.ToHashSet(StringComparer.Ordinal), AwaitingRecording.ToHashSet(StringComparer.Ordinal));
-    }
-
-    /// <summary>
-    /// Once a recording lands, its slug has to leave <see cref="AwaitingRecording"/> so the
-    /// shipped-GIF check covers it again.
-    /// </summary>
-    [Theory]
-    [MemberData(nameof(AwaitingRecordingCases))]
-    public void AwaitingRecordingIsDroppedOnceTheGifIsCommitted(string slug)
-    {
-        var path = Path.Combine(TapesDirectory, $"{slug}.gif");
-        Assert.False(
-            File.Exists(path),
-            $"docs/tapes/{slug}.gif exists: remove {slug} from WikiTapeTests.AwaitingRecording.");
     }
 
     /// <summary>
