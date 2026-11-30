@@ -316,7 +316,8 @@ Stop and restart run longer: each fixture container runs a shell or `sleep` as P
 which ignores SIGTERM, so `wslc stop` waits for its timeout once per container. In the
 first workflow recording, restart finished at about 21.5 seconds and the manual download
 at about 9.4 seconds; their pauses are 24 and 12 seconds, a little margin for a slower
-runner. Stop's 24-second pause covered its run in that recording.
+runner. With those pauses, the re-recorded manual GIF ends at about 12 seconds and the
+restart GIF at about 27 seconds. Stop's 24-second pause covered its run in the first recording.
 Preview each GIF: increase its `Sleep` if a command is unfinished, and reduce
 idle time if needed to aim for 20 seconds. A longer host operation takes
 precedence over the duration target; never hide an unfinished command.
