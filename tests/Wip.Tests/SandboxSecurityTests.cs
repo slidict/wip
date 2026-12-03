@@ -82,6 +82,21 @@ public class SandboxSecurityTests
         Assert.Contains($"sandboxes.first.resources.{message}", Assert.Throws<ConfigException>(() => Settings("\n    resources:\n      " + value)).Message);
 
     [Theory]
+    [InlineData("resources", "cpus", "0.5")]
+    [InlineData("resources", "memory", "512m")]
+    [InlineData("security", "user", "1000")]
+    [InlineData("security", "user", "1000:1000")]
+    public void ATrailingNewlineIsRejectedWhileTheSameValueLoads(string block, string key, string value)
+    {
+        // Double-quoted YAML, so \n is a real line feed in the value. `$` would match before it.
+        var error = Assert.Throws<ConfigException>(() => Settings($"\n    {block}:\n      {key}: \"{value}\\n\""));
+        Assert.Contains($"sandboxes.first.{block}.{key}", error.Message);
+        Assert.Throws<ConfigException>(() => Settings($"\n    {block}:\n      {key}: \"{value} \""));
+        var loaded = First($"\n    {block}:\n      {key}: \"{value}\"");
+        Assert.Equal(value, block == "security" ? loaded.Security!.User : key == "cpus" ? loaded.Resources!.Cpus : loaded.Resources!.Memory);
+    }
+
+    [Theory]
     [InlineData("security", "seccomp")]
     [InlineData("resources", "disk")]
     public void ANameKeyInsideABlockDoesNotMoveTheErrorLocation(string block, string key)

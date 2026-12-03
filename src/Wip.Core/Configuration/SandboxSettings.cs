@@ -321,10 +321,13 @@ public sealed partial class SandboxSettings
     private const long MinimumNanoCpus = 10_000_000L;
     private const long MinimumMemoryBytes = 6L * 1024 * 1024;
 
-    /// <summary>Exact decimal to billionths, without going through a float.</summary>
+    /// <summary>
+    /// Exact decimal to billionths, without going through a float. Anchored with <c>\z</c>, so a
+    /// trailing newline is rejected rather than passed to the backend.
+    /// </summary>
     internal static long? NanoCpus(string text)
     {
-        var match = Regex.Match(text, @"^([0-9]{1,9})(?:\.([0-9]{1,9}))?$", RegexOptions.CultureInvariant);
+        var match = Regex.Match(text, @"^([0-9]{1,9})(?:\.([0-9]{1,9}))?\z", RegexOptions.CultureInvariant);
         if (!match.Success) return null;
         var value = long.Parse(match.Groups[1].Value) * 1_000_000_000L + long.Parse(match.Groups[2].Value.PadRight(9, '0'));
         return value > 0 ? value : null;
@@ -332,7 +335,7 @@ public sealed partial class SandboxSettings
 
     internal static long? MemoryBytes(string text)
     {
-        var match = Regex.Match(text, @"^([1-9][0-9]{0,12})([bkmg])$", RegexOptions.CultureInvariant);
+        var match = Regex.Match(text, @"^([1-9][0-9]{0,12})([bkmg])\z", RegexOptions.CultureInvariant);
         if (!match.Success) return null;
         var unit = match.Groups[2].Value switch { "b" => 1L, "k" => 1L << 10, "m" => 1L << 20, _ => 1L << 30 };
         try { return checked(long.Parse(match.Groups[1].Value) * unit); }
@@ -349,7 +352,7 @@ public sealed partial class SandboxSettings
             user = block["user"] as string;
             // Numeric only: a name resolves through the image's /etc/passwd, differently per
             // image, and cannot be compared with what inspect records.
-            if (user is null || !NumericUser().IsMatch(user) || user.Split(':').Any(id => !uint.TryParse(id, out var n) || n == uint.MaxValue))
+            if (user is null || !NumericUser().IsMatch(user) || user.Split(':').Any(id => !uint.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) || n == uint.MaxValue))
                 throw new ConfigException($"{path}.user must be a quoted numeric uid or uid:gid, as in '1000:1000'");
         }
         List<string>? capDrop = null;
@@ -490,7 +493,8 @@ public sealed partial class SandboxSettings
         return name;
     }
 
-    [GeneratedRegex("^(0|[1-9][0-9]{0,9})(:(0|[1-9][0-9]{0,9}))?$", RegexOptions.CultureInvariant)]
+    // \z, not $: $ also matches before a final newline, which would let "1000\n" through to -u.
+    [GeneratedRegex(@"^(0|[1-9][0-9]{0,9})(:(0|[1-9][0-9]{0,9}))?\z", RegexOptions.CultureInvariant)]
     private static partial Regex NumericUser();
 
     [GeneratedRegex("^[a-z][a-z0-9_-]{0,62}$", RegexOptions.CultureInvariant)]
