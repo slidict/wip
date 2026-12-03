@@ -218,7 +218,7 @@ public sealed class SandboxLifecycle(
                 if (recorded.Id is null || recorded.State != "created")
                     throw Failure(name, $"create did not leave a created container (state {recorded.State}); nothing was started, inspect status before recovery");
                 if (LimitMismatches(definition, recorded) is { } detail)
-                    throw Failure(name, RemoveUnstarted(recorded.Id, volumeDefs, detail));
+                    throw Failure(name, RemoveUnstarted(name, recorded.Id, volumeDefs, detail));
                 var started = backend(["start", recorded.Id], MutationTimeout, SandboxConsoleMode.Stream);
                 if (started.Code != 0) return started.Code;
             }
@@ -705,14 +705,23 @@ public sealed class SandboxLifecycle(
     /// A container wip has just created with the declared flags and WSLC did not record them.
     /// It never started, so it is removed: left behind, the next create would read it as drift
     /// and advise destroy-then-create, when creating again cannot change what WSLC records.
-    /// Its volumes are reconciled the way destroy does, so an ephemeral one is not left over.
+    /// Its volumes are reconciled in the order <see cref="Destroy"/> uses: once while the
+    /// container still mounts them, which records an ephemeral volume's first use, and again
+    /// after removal, which then removes it rather than retaining it as never used.
     /// </summary>
-    private string RemoveUnstarted(string id, IReadOnlyList<VolumeDefinition> volumeDefs, string detail)
+    private string RemoveUnstarted(string name, string id, IReadOnlyList<VolumeDefinition> volumeDefs, string detail)
     {
         var message = $"WSLC did not record the declared {detail}; the restriction is unverified";
+        foreach (var vDef in volumeDefs)
+        {
+            var code = volumes?.Reconcile(vDef.Name) ?? 0;
+            if (code != 0) return $"{message}; reconciling volume {vDef.Name} before removal exited {code}, so the unstarted container was kept; inspect status before recovery";
+        }
         var removed = backend(["remove", "-f", id], MutationTimeout, SandboxConsoleMode.Stream);
         if (removed.Code != 0)
             return $"{message}, and removing the unstarted container failed (exit {removed.Code}); inspect status before recovery";
+        if (Status(name).Id is not null)
+            return $"{message}, and the unstarted container still exists after removal; inspect status before recovery";
         foreach (var vDef in volumeDefs)
         {
             var code = volumes?.Reconcile(vDef.Name) ?? 0;
