@@ -89,15 +89,19 @@ function Invoke-SandboxSecurityE2E([string] $Namespace) {
         }
         $memory = Read-Inside 'sec-limited' 'cat /sys/fs/cgroup/memory.max' 'memory.max'
         if ($memory -ne '67108864') { throw "sec-limited memory.max is '$memory' $When, expected 67108864" }
-        # Asserted so docs/sandbox-security.md's "RAM only" stays true: WSLC does not limit
-        # swap, and if a later version does, this fails and the document has to change.
+        # A warning, not a failure: WSLC does not limit swap, which docs/sandbox-security.md
+        # states as "RAM only". If a later WSLC starts limiting it, CI stays green and the
+        # warning says the document has to be revisited.
         $swap = Read-Inside 'sec-limited' 'cat /sys/fs/cgroup/memory.swap.max 2>/dev/null || echo absent' 'memory.swap.max'
         if ($swap -notin @('max', 'absent')) { Write-Warning "memory.swap.max is '$swap'; WSLC may now limit swap -- update docs/sandbox-security.md" }
         $effective = Read-CapabilityMask 'sec-limited' 'CapEff'
         if ($effective -ne '0000000000000000') { throw "sec-limited CapEff is $effective $When, expected none" }
 
-        # The operation, which the control proved possible.
-        $chown = Invoke-WipHere @('sandbox', 'exec', 'sec-limited', '--', 'sh', '-c', 'touch /tmp/owned && chown 1:1 /tmp/owned')
+        # The operation, which the control proved possible. The file is created and checked
+        # first, so a failed touch cannot pass as a blocked chown.
+        Assert-Exit (Invoke-WipHere @('sandbox', 'exec', 'sec-limited', '--', 'sh', '-c', 'touch /tmp/owned && test -f /tmp/owned')) 0 `
+            "create the file to chown $When"
+        $chown = Invoke-WipHere @('sandbox', 'exec', 'sec-limited', '--', 'chown', '1:1', '/tmp/owned')
         Assert-NonZero $chown "chown without CAP_CHOWN $When"
     }
 
