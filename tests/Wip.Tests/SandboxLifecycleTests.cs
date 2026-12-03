@@ -16,6 +16,20 @@ public class SandboxLifecycleTests
         """ + suffix, allowAliases: false)).SandboxResources;
 
     [Fact]
+    public void RunArgvWithoutDeclaredLimitsIsPinnedInFull()
+    {
+        // The whole argv, so any flag added for an opt-in declaration fails here when it leaks
+        // into a sandbox that declares nothing.
+        var fake = new Fake();
+        Assert.Equal(0, new SandboxLifecycle(Settings(), fake.Run).Create("first"));
+        Assert.Equal(new[]
+        {
+            "run", "--name", fake.Name, "-d", "--label", $"{SandboxLifecycle.OwnerLabel}=v1:test:sandbox:first", "fixture:latest",
+        }, Assert.Single(fake.Calls, argv => argv[0] == "run"));
+        Assert.DoesNotContain(fake.Calls, argv => argv[0] is "create" or "start");
+    }
+
+    [Fact]
     public void EntrypointPrecedesImageAndCommandSuppliesItsArguments()
     {
         var fake = new Fake();
