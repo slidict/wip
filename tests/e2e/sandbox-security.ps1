@@ -17,7 +17,11 @@ function Invoke-SandboxSecurityE2E([string] $Namespace) {
     function Invoke-Bounded([string] $Exe, [string[]] $Arguments, [int] $TimeoutSeconds = 180) {
         $job = Start-Job -ScriptBlock {
             param($exe, $argv, $cwd)
-            Set-Location $cwd
+            # A job does not inherit the caller's location. If the workspace cannot be entered,
+            # say so and run nothing: wip resolved from another directory would read another
+            # wip.yml, or none, and its failure would look like the assertion's.
+            try { Set-Location -LiteralPath $cwd -ErrorAction Stop }
+            catch { return [pscustomobject]@{ SetupError = "cannot enter ${cwd}: $_" } }
             $text = & $exe @argv 2>&1 | Out-String
             [pscustomobject]@{ Code = $LASTEXITCODE; Output = $text }
         } -ArgumentList $Exe, $Arguments, $script:Workspace
@@ -26,8 +30,18 @@ function Invoke-SandboxSecurityE2E([string] $Namespace) {
             if (-not (Wait-Job $job -Timeout $TimeoutSeconds)) {
                 throw "timed out after ${TimeoutSeconds}s: $Exe $($Arguments -join ' ')"
             }
-            $result = Receive-Job $job -ErrorAction SilentlyContinue
-            if ($null -eq $result) { throw "no result from: $Exe $($Arguments -join ' ')" }
+            if ($job.State -eq 'Failed') {
+                throw "job failed before running $Exe $($Arguments -join ' '): $($job.ChildJobs[0].JobStateInfo.Reason)"
+            }
+            # Error records are collected, not dropped: a native command's expected non-zero
+            # exit can arrive as one (see network-isolation.ps1), so they do not stop this call,
+            # but they are reported whenever no result came back.
+            $jobErrors = @()
+            $result = Receive-Job $job -ErrorAction SilentlyContinue -ErrorVariable jobErrors
+            if ($null -ne $result -and $result.PSObject.Properties['SetupError']) {
+                throw "job setup failed, $Exe was not run: $($result.SetupError)"
+            }
+            if ($null -eq $result) { throw "no result from: $Exe $($Arguments -join ' ')$(if ($jobErrors) { " -- $($jobErrors -join '; ')" })" }
             if ($null -eq $result.Code) { throw "no exit status from: $Exe $($Arguments -join ' ')" }
             $output = [string]$result.Output
             $code = $result.Code
@@ -89,20 +103,41 @@ function Invoke-SandboxSecurityE2E([string] $Namespace) {
         }
         $memory = Read-Inside 'sec-limited' 'cat /sys/fs/cgroup/memory.max' 'memory.max'
         if ($memory -ne '67108864') { throw "sec-limited memory.max is '$memory' $When, expected 67108864" }
-        # A warning, not a failure: WSLC does not limit swap, which docs/sandbox-security.md
-        # states as "RAM only". If a later WSLC starts limiting it, CI stays green and the
-        # warning says the document has to be revisited.
-        $swap = Read-Inside 'sec-limited' 'cat /sys/fs/cgroup/memory.swap.max 2>/dev/null || echo absent' 'memory.swap.max'
-        if ($swap -notin @('max', 'absent')) { Write-Warning "memory.swap.max is '$swap'; WSLC may now limit swap -- update docs/sandbox-security.md" }
+        # A failure, not a warning: docs/sandbox-security.md says memory limits RAM only and
+        # that swap stays unlimited. A finite swap limit means a later WSLC changed that and the
+        # document has to be revisited. A file that is genuinely absent (no swap accounting)
+        # passes; a file that exists but cannot be read fails, through Read-Inside's exit check.
+        $swap = Read-Inside 'sec-limited' `
+            'if [ -e /sys/fs/cgroup/memory.swap.max ]; then cat /sys/fs/cgroup/memory.swap.max; else echo absent; fi' 'memory.swap.max'
+        if ($swap -notin @('max', 'absent')) {
+            throw "sec-limited memory.swap.max is '$swap' $When; WSLC now limits swap, so docs/sandbox-security.md must be revisited"
+        }
         $effective = Read-CapabilityMask 'sec-limited' 'CapEff'
         if ($effective -ne '0000000000000000') { throw "sec-limited CapEff is $effective $When, expected none" }
+        $bounding = Read-CapabilityMask 'sec-limited' 'CapBnd'
+        if ($bounding -ne '0000000000000000') { throw "sec-limited CapBnd is $bounding $When, expected none for cap_drop: [ALL]" }
 
         # The operation, which the control proved possible. The file is created and checked
-        # first, so a failed touch cannot pass as a blocked chown.
-        Assert-Exit (Invoke-WipHere @('sandbox', 'exec', 'sec-limited', '--', 'sh', '-c', 'touch /tmp/owned && test -f /tmp/owned')) 0 `
+        # first, and the chown must fail with a permission denial: a failed setup, a refused
+        # exec or a missing applet would also exit non-zero, and none of them is the capability.
+        Assert-Exit (Invoke-WipHere @('sandbox', 'exec', 'sec-limited', '--', 'sh', '-c', 'rm -f /tmp/owned && touch /tmp/owned && test -f /tmp/owned')) 0 `
             "create the file to chown $When"
         $chown = Invoke-WipHere @('sandbox', 'exec', 'sec-limited', '--', 'chown', '1:1', '/tmp/owned')
         Assert-NonZero $chown "chown without CAP_CHOWN $When"
+        Assert-Match $chown 'Operation not permitted|Permission denied' "chown without CAP_CHOWN is denied for want of permission $When"
+    }
+
+    # What sec-user declares in wip.yml: uid and gid 1000, and NET_RAW out of the bounding set.
+    function Assert-User([string] $When) {
+        $record = Get-Inspected 'sec-user'
+        if ($record.Config.User -ne '1000:1000') { throw "sec-user Config.User is '$($record.Config.User)' $When, expected 1000:1000" }
+        if ((@($record.HostConfig.CapDrop) -join ',') -ne 'NET_RAW') { throw "sec-user CapDrop is [$(@($record.HostConfig.CapDrop) -join ', ')] $When, expected [NET_RAW]" }
+        $uid = Read-Inside 'sec-user' 'id -u' 'id -u'
+        if ($uid -ne '1000') { throw "sec-user runs as uid $uid $When, expected 1000" }
+        $gid = Read-Inside 'sec-user' 'id -g' 'id -g'
+        if ($gid -ne '1000') { throw "sec-user runs as gid $gid $When, expected 1000" }
+        $bounding = Read-CapabilityMask 'sec-user' 'CapBnd'
+        if (Test-CapabilityBit $bounding 13) { throw "sec-user still holds CAP_NET_RAW in CapBnd ($bounding) $When" }
     }
 
     try {
@@ -134,19 +169,16 @@ function Invoke-SandboxSecurityE2E([string] $Namespace) {
         Assert-Limited 'after create'
 
         # ------------------------------------------------------------ user and one dropped capability
-        $record = Get-Inspected 'sec-user'
-        if ($record.Config.User -ne '1000:1000') { throw "sec-user Config.User is '$($record.Config.User)', expected 1000:1000" }
-        if ((@($record.HostConfig.CapDrop) -join ',') -ne 'NET_RAW') { throw "sec-user CapDrop is [$(@($record.HostConfig.CapDrop) -join ', ')], expected [NET_RAW]" }
-        $uid = Read-Inside 'sec-user' 'id -u' 'id -u'
-        if ($uid -ne '1000') { throw "sec-user runs as uid $uid, expected 1000" }
-        $bounding = Read-CapabilityMask 'sec-user' 'CapBnd'
-        if (Test-CapabilityBit $bounding 13) { throw "sec-user still holds CAP_NET_RAW in CapBnd ($bounding)" }
+        Assert-User 'after create'
 
         # ------------------------------------------------------------ limits survive a resume
-        Assert-Exit (Invoke-WipHere @('sandbox', 'stop', 'sec-limited')) 0 'stop sec-limited'
-        Assert-Exit (Invoke-WipHere @('sandbox', 'create', 'sec-limited')) 0 'resume sec-limited'
-        Assert-Match (Invoke-WipHere @('sandbox', 'status', 'sec-limited')) 'sec-limited\s+running' 'sec-limited resumed'
+        foreach ($sandbox in 'sec-limited', 'sec-user') {
+            Assert-Exit (Invoke-WipHere @('sandbox', 'stop', $sandbox)) 0 "stop $sandbox"
+            Assert-Exit (Invoke-WipHere @('sandbox', 'create', $sandbox)) 0 "resume $sandbox"
+            Assert-Match (Invoke-WipHere @('sandbox', 'status', $sandbox)) "$sandbox\s+running" "$sandbox resumed"
+        }
         Assert-Limited 'after a resume'
+        Assert-User 'after a resume'
 
         # ------------------------------------------------------------ drift is refused
         #
@@ -161,7 +193,9 @@ function Invoke-SandboxSecurityE2E([string] $Namespace) {
         $refused = Invoke-WipHere @('sandbox', 'create', 'sec-drift')
         Assert-NonZero $refused 'sandbox create on a container without the declared limits'
         Assert-Match $refused 'does not carry the declared' 'the refusal names the missing limit'
-        Assert-NonZero (Invoke-WipHere @('sandbox', 'exec', 'sec-drift', '--', 'true')) 'exec into a container without the declared limits'
+        $enter = Invoke-WipHere @('sandbox', 'exec', 'sec-drift', '--', 'true')
+        Assert-NonZero $enter 'exec into a container without the declared limits'
+        Assert-Match $enter 'does not carry the declared' 'the exec refusal names the missing limit'
 
         # destroy-then-create is the advertised way through, and must produce the limits.
         Assert-Exit (Invoke-WipHere @('sandbox', 'destroy', 'sec-drift')) 0 'destroy the drifted container'
@@ -173,20 +207,33 @@ function Invoke-SandboxSecurityE2E([string] $Namespace) {
     }
     finally {
         # Warnings rather than throws, as in network-isolation.ps1: this also runs on the way
-        # out of a failure and must not replace it.
+        # out of a failure and must not replace it, and one failed cleanup must not skip the
+        # rest. A cleanup failure still fails the run, through the runner's own flag.
         foreach ($sandbox in $sandboxes) {
             try {
                 $cleanup = Invoke-WipHere @('sandbox', 'destroy', $sandbox)
-                if ($cleanup.Code -ne 0) { Write-Warning "security fixture cleanup failed (${sandbox}): $($cleanup.Output.Trim())" }
+                if ($cleanup.Code -ne 0) {
+                    $script:Failed = $true
+                    Write-Warning "security fixture cleanup failed (${sandbox}): $($cleanup.Output.Trim())"
+                }
             }
-            catch { Write-Warning "security fixture cleanup failed (${sandbox}): $_" }
+            catch {
+                $script:Failed = $true
+                Write-Warning "security fixture cleanup failed (${sandbox}): $_"
+            }
         }
         if ($handmade) {
             try {
                 $cleanup = Invoke-WslcHere @('remove', '-f', $handmade)
-                if ($cleanup.Code -ne 0) { Write-Warning "hand-made container was left behind (${handmade}): $($cleanup.Output.Trim())" }
+                if ($cleanup.Code -ne 0) {
+                    $script:Failed = $true
+                    Write-Warning "hand-made container was left behind (${handmade}): $($cleanup.Output.Trim())"
+                }
             }
-            catch { Write-Warning "hand-made container was left behind (${handmade}): $_" }
+            catch {
+                $script:Failed = $true
+                Write-Warning "hand-made container was left behind (${handmade}): $_"
+            }
         }
     }
 }

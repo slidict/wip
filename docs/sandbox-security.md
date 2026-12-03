@@ -111,9 +111,10 @@ without blocks.
 (`.github/workflows/e2e-windows.yml`). It asserts:
 
 - the values inspect records,
-- the same limits from inside the container: `cpu.max`, `memory.max`, `id -u`, and the capability masks in `/proc/self/status`,
-- that `chown` fails without `CAP_CHOWN`, after showing it works on a control sandbox that declares nothing,
-- that the limits hold after a stop and resume,
+- the same limits from inside the container: `cpu.max`, `memory.max`, `id -u`, `id -g`, and the effective and bounding capability masks in `/proc/self/status`,
+- that `memory.swap.max` stays unlimited, so the "RAM only" statement above fails the test if WSLC changes it,
+- that `chown` is denied for want of permission without `CAP_CHOWN`, after showing it works on a control sandbox that declares nothing,
+- that the limits hold after a stop and resume of each limited sandbox,
 - that an owned container created by hand without the limits is refused until it is destroyed and recreated.
 
 Not covered:
