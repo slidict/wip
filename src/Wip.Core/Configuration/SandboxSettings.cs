@@ -119,7 +119,7 @@ public sealed partial class SandboxSettings
         var networksByName = new Dictionary<string, NetworkDefinition>(StringComparer.Ordinal);
         foreach (var item in Sequence(raw, "networks"))
         {
-            RejectUnsupported(item, "networks", ["egress"]);
+            RejectUnsupported(item, "networks", ["egress"], named: true);
             var entry = Entry(item, "networks", "name", "internal");
             var name = Name(entry, "networks");
             if (entry.GetValueOrDefault("internal") is not bool isInternal)
@@ -133,7 +133,7 @@ public sealed partial class SandboxSettings
         var sandboxNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in Sequence(raw, "sandboxes"))
         {
-            RejectUnsupported(item, "sandboxes", UnsupportedControls.Keys);
+            RejectUnsupported(item, "sandboxes", UnsupportedControls.Keys, named: true);
             var entry = Entry(item, "sandboxes", "name", "image", "volumes", "report_relay", "network", "command", "entrypoint", "resources", "security");
             var name = Name(entry, "sandboxes");
             if (!sandboxNames.Add(name)) throw new ConfigException($"Duplicate sandbox name: {name}");
@@ -265,10 +265,14 @@ public sealed partial class SandboxSettings
         "CHECKPOINT_RESTORE",
     };
 
-    private static void RejectUnsupported(object? value, string path, IEnumerable<string> keys)
+    /// <param name="named">
+    /// A sequence entry identified by its own <c>name</c>. A block such as <c>resources:</c> is
+    /// already identified by its path, so a <c>name</c> key inside it must not move the location.
+    /// </param>
+    private static void RejectUnsupported(object? value, string path, IEnumerable<string> keys, bool named = false)
     {
         if (RubyValue.AsMapping(value) is not { } entry) return;
-        var label = entry.GetValueOrDefault("name") is string name && ResourceName().IsMatch(name) ? $"{path}.{name}" : path;
+        var label = named && entry.GetValueOrDefault("name") is string name && ResourceName().IsMatch(name) ? $"{path}.{name}" : path;
         foreach (var key in keys)
         {
             if (entry.ContainsKey(key))
@@ -297,6 +301,9 @@ public sealed partial class SandboxSettings
             nanoCpus = cpus is null ? null : NanoCpus(cpus);
             if (nanoCpus is null)
                 throw new ConfigException($"{path}.cpus must be a quoted decimal string greater than 0 with at most 9 fractional digits, as in '1.5'");
+            // WSLC rejects less at create time; refusing here names the bound before anything runs.
+            if (nanoCpus < MinimumNanoCpus)
+                throw new ConfigException($"{path}.cpus must be at least 0.01");
         }
         if (block.ContainsKey("memory"))
         {
@@ -304,9 +311,15 @@ public sealed partial class SandboxSettings
             memoryBytes = memory is null ? null : MemoryBytes(memory);
             if (memoryBytes is null)
                 throw new ConfigException($"{path}.memory must be a positive integer followed by b, k, m or g (binary units), as in 512m");
+            if (memoryBytes < MinimumMemoryBytes)
+                throw new ConfigException($"{path}.memory must be at least 6m (6291456 bytes)");
         }
         return new(cpus, nanoCpus, memory, memoryBytes);
     }
+
+    // The smallest values WSLC accepts for --cpus and -m.
+    private const long MinimumNanoCpus = 10_000_000L;
+    private const long MinimumMemoryBytes = 6L * 1024 * 1024;
 
     /// <summary>Exact decimal to billionths, without going through a float.</summary>
     internal static long? NanoCpus(string text)

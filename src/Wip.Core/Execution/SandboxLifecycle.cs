@@ -217,7 +217,8 @@ public sealed class SandboxLifecycle(
                 var recorded = Status(name);
                 if (recorded.Id is null || recorded.State != "created")
                     throw Failure(name, $"create did not leave a created container (state {recorded.State}); nothing was started, inspect status before recovery");
-                VerifyLimits(name, definition, recorded, freshlyCreated: true);
+                if (LimitMismatches(definition, recorded) is { } detail)
+                    throw Failure(name, RemoveUnstarted(recorded.Id, volumeDefs, detail));
                 var started = backend(["start", recorded.Id], MutationTimeout, SandboxConsoleMode.Stream);
                 if (started.Code != 0) return started.Code;
             }
@@ -518,7 +519,8 @@ public sealed class SandboxLifecycle(
     /// The verified, running container's ID -- verified including its declared boundary.
     /// </summary>
     /// <remarks>
-    /// The network check lives here because this is the guard <see cref="Exec"/>,
+    /// The network check, and <see cref="VerifyLimits"/> for declared <c>resources:</c> and
+    /// <c>security:</c>, live here because this is the guard <see cref="Exec"/>,
     /// <see cref="CaptureReport"/>, <see cref="ExecArguments"/>, <see cref="ExecInteractive"/> and
     /// <see cref="Attach"/> all pass through. Create refuses a container that is not attached
     /// to exactly its declared network, but until this, nothing else did: a container made
@@ -688,17 +690,41 @@ public sealed class SandboxLifecycle(
     }
 
     /// <summary>
-    /// Compares the recorded limits with the declared ones. Undeclared asserts nothing, as with
-    /// <c>network:</c>. A container created before a limit was declared records none, which
-    /// fails here, so it is refused rather than run or entered without the restriction.
+    /// Refuses an existing container whose recorded limits differ from the declared ones.
+    /// Undeclared asserts nothing, as with <c>network:</c>. A container created before a limit
+    /// was declared records none, which fails here, so it is refused rather than run or
+    /// entered without the restriction.
     /// </summary>
-    /// <param name="freshlyCreated">
-    /// A container wip has just created with the declared flags: a mismatch there means WSLC did
-    /// not record them, which recreating would not change, so the advice differs from drift.
-    /// </param>
-    private static void VerifyLimits(string name, SandboxDefinition definition, SandboxStatus status, bool freshlyCreated = false)
+    private static void VerifyLimits(string name, SandboxDefinition definition, SandboxStatus status)
     {
-        if (definition.Resources is null && definition.Security is null) return;
+        if (LimitMismatches(definition, status) is { } detail)
+            throw Failure(name, $"existing container does not carry the declared {detail}; run sandbox destroy, confirm absence, then sandbox create");
+    }
+
+    /// <summary>
+    /// A container wip has just created with the declared flags and WSLC did not record them.
+    /// It never started, so it is removed: left behind, the next create would read it as drift
+    /// and advise destroy-then-create, when creating again cannot change what WSLC records.
+    /// Its volumes are reconciled the way destroy does, so an ephemeral one is not left over.
+    /// </summary>
+    private string RemoveUnstarted(string id, IReadOnlyList<VolumeDefinition> volumeDefs, string detail)
+    {
+        var message = $"WSLC did not record the declared {detail}; the restriction is unverified";
+        var removed = backend(["remove", "-f", id], MutationTimeout, SandboxConsoleMode.Stream);
+        if (removed.Code != 0)
+            return $"{message}, and removing the unstarted container failed (exit {removed.Code}); inspect status before recovery";
+        foreach (var vDef in volumeDefs)
+        {
+            var code = volumes?.Reconcile(vDef.Name) ?? 0;
+            if (code != 0) message += $"; reconciling volume {vDef.Name} exited {code}";
+        }
+        return $"{message}, so the container was removed without starting. Creating it again will not help";
+    }
+
+    /// <summary>Each declared limit the recorded values do not match, or null when all do or none is declared.</summary>
+    private static string? LimitMismatches(SandboxDefinition definition, SandboxStatus status)
+    {
+        if (definition.Resources is null && definition.Security is null) return null;
         var limits = status.Limits;
         var mismatches = new List<string>();
         if (definition.Resources is { NanoCpus: { } nanoCpus } resources && limits.NanoCpus != nanoCpus)
@@ -710,11 +736,7 @@ public sealed class SandboxLifecycle(
         if (definition.Security?.CapDrop is { } capDrop &&
             (limits.CapDrop is not { } recorded || !recorded.ToHashSet(StringComparer.Ordinal).SetEquals(capDrop) || recorded.Count != capDrop.Count))
             mismatches.Add($"security.cap_drop (declared [{string.Join(", ", capDrop)}], inspected {(limits.CapDrop is { } c ? $"[{string.Join(", ", c)}]" : "nothing")})");
-        if (mismatches.Count == 0) return;
-        var detail = string.Join("; ", mismatches);
-        throw Failure(name, freshlyCreated
-            ? $"WSLC did not record the declared {detail}; the restriction is unverified, so the container was not started"
-            : $"existing container does not carry the declared {detail}; run sandbox destroy, confirm absence, then sandbox create");
+        return mismatches.Count == 0 ? null : string.Join("; ", mismatches);
     }
 
     private static string FormatCpus(long nanoCpus) =>

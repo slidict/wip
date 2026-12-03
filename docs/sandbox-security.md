@@ -21,8 +21,8 @@ sandboxes:
   - name: tool
     image: example/tool:1
     resources:
-      cpus: '1.5'      # quoted decimal greater than 0
-      memory: 512m     # integer followed by b, k, m or g (binary units)
+      cpus: '1.5'      # quoted decimal, at least 0.01
+      memory: 512m     # integer followed by b, k, m or g (binary units), at least 6m
     security:
       user: '1000:1000'  # numeric uid or uid:gid
       cap_drop: [ALL]    # capability names, or ALL
@@ -37,6 +37,8 @@ Both blocks are optional, and each needs at least one of its keys.
 | `security.user` | `-u <value>` | `Config.User` equals the value exactly |
 | `security.cap_drop` | one `--cap-drop <name>` per entry | `HostConfig.CapDrop` holds exactly the names passed |
 
+- `cpus` must be at least `0.01` and `memory` at least `6m` (6291456 bytes, in any unit):
+  WSLC rejects less, so the configuration is refused when it loads.
 - `cpus` and `user` must be quoted: `cpus: 1.5` loads as a number and is rejected with a
   message saying so.
 - `user` must be numeric. A name like `nobody` resolves through each image's own
@@ -60,7 +62,7 @@ value, and only then runs `start`. A value WSLC did not record therefore never r
 
 | Situation | Result |
 | --- | --- |
-| A fresh container does not show a declared value | Not started. The error names the key, the declared value and the inspected value. Recreating would not help, so it is not suggested |
+| A fresh container does not show a declared value | Never started, and removed. The error names the key, the declared value and the inspected value, and says creating again will not help; a second `sandbox create` reports the same |
 | An existing container (running, stopped or created) does not show a declared value | Refused; run `sandbox destroy`, confirm absence, then `sandbox create` |
 | A container created before the block was declared | Same: it records no limits, so it does not match |
 | The inspect record has no `HostConfig` | Never matches a declaration |

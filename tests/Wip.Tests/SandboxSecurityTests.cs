@@ -57,18 +57,39 @@ public class SandboxSecurityTests
     }
 
     [Theory]
-    [InlineData("0.000000001", 1L)]
+    [InlineData("0.01", 10_000_000L)]
+    [InlineData("1.000000001", 1_000_000_001L)]
     [InlineData("2", 2_000_000_000L)]
     [InlineData("0.25", 250_000_000L)]
     public void CpusConvertsExactlyWithoutAFloat(string cpus, long nanoCpus) =>
         Assert.Equal(nanoCpus, First($"\n    resources:\n      cpus: '{cpus}'").Resources!.NanoCpus);
 
     [Theory]
-    [InlineData("1b", 1L)]
-    [InlineData("4k", 4096L)]
+    [InlineData("6m", 6_291_456L)]
+    [InlineData("6144k", 6_291_456L)]
+    [InlineData("6291456b", 6_291_456L)]
     [InlineData("2g", 2L * 1024 * 1024 * 1024)]
     public void MemoryUsesBinaryUnits(string memory, long bytes) =>
         Assert.Equal(bytes, First($"\n    resources:\n      memory: {memory}").Resources!.MemoryBytes);
+
+    [Theory]
+    [InlineData("cpus: '0.009'", "cpus must be at least 0.01")]
+    [InlineData("cpus: '0.009999999'", "cpus must be at least 0.01")]
+    [InlineData("memory: 5m", "memory must be at least 6m (6291456 bytes)")]
+    [InlineData("memory: 6143k", "memory must be at least 6m (6291456 bytes)")]
+    [InlineData("memory: 6291455b", "memory must be at least 6m (6291456 bytes)")]
+    public void ValuesBelowWhatWslcAcceptsAreRejectedAtLoad(string value, string message) =>
+        Assert.Contains($"sandboxes.first.resources.{message}", Assert.Throws<ConfigException>(() => Settings("\n    resources:\n      " + value)).Message);
+
+    [Theory]
+    [InlineData("security", "seccomp")]
+    [InlineData("resources", "disk")]
+    public void ANameKeyInsideABlockDoesNotMoveTheErrorLocation(string block, string key)
+    {
+        var error = Assert.Throws<ConfigException>(() => Settings($"\n    {block}:\n      name: elsewhere\n      {key}: true"));
+        Assert.Contains($"sandboxes.first.{block}.{key} is not supported", error.Message);
+        Assert.DoesNotContain("elsewhere", error.Message);
+    }
 
     [Fact]
     public void OneKeyPerBlockIsEnough()
@@ -209,6 +230,7 @@ public class SandboxSecurityTests
         public string[]? CapDrop;
         public string[]? Cmd;
         public string[]? Entrypoint;
+        public int RemoveCode;
 
         public SandboxCommandResult Run(IReadOnlyList<string> argv, TimeSpan timeout, SandboxConsoleMode console)
         {
@@ -240,6 +262,9 @@ public class SandboxSecurityTests
                 case "start":
                     State = "running";
                     return new(0, "");
+                case "remove":
+                    if (RemoveCode == 0) Exists = false;
+                    return new(RemoveCode, "");
                 default:
                     return new(0, "");
             }
@@ -301,13 +326,40 @@ public class SandboxSecurityTests
     [InlineData("resources.memory (declared 512m = 536870912 bytes, inspected 0 bytes)")]
     [InlineData("security.user (declared 1000:1000, inspected '')")]
     [InlineData("security.cap_drop (declared [ALL], inspected [])")]
-    public void AFreshContainerWithoutTheRecordedLimitsIsNeverStarted(string mismatch)
+    public void AFreshContainerWithoutTheRecordedLimitsIsRemovedUnstarted(string mismatch)
     {
         var fake = new Fake { IgnoreLimits = true };
-        var error = Assert.Throws<WipException>(() => new SandboxLifecycle(Settings(), fake.Run).Create("first"));
+        var lifecycle = new SandboxLifecycle(Settings(), fake.Run);
+        var error = Assert.Throws<WipException>(() => lifecycle.Create("first"));
         Assert.Contains("WSLC did not record the declared ", error.Message);
         Assert.Contains(mismatch, error.Message);
+        Assert.Contains("removed without starting. Creating it again will not help", error.Message);
         Assert.DoesNotContain("sandbox create", error.Message);
+        Assert.False(fake.Ran("start"));
+        Assert.Contains(fake.Calls, c => c.SequenceEqual(new[] { "remove", "-f", "backend-id" }));
+        Assert.Equal("not found", lifecycle.Status("first").State);
+    }
+
+    [Fact]
+    public void ASecondCreateRepeatsTheBackendFailureRatherThanDriftAdvice()
+    {
+        var fake = new Fake { IgnoreLimits = true };
+        var lifecycle = new SandboxLifecycle(Settings(), fake.Run);
+        var first = Assert.Throws<WipException>(() => lifecycle.Create("first")).Message;
+        var second = Assert.Throws<WipException>(() => lifecycle.Create("first")).Message;
+        Assert.Equal(first, second);
+        Assert.DoesNotContain("existing container does not carry", second);
+        Assert.Equal(2, fake.Calls.Count(c => c[0] == "create"));
+        Assert.False(fake.Ran("start"));
+    }
+
+    [Fact]
+    public void AnUnstartedContainerThatCannotBeRemovedIsReported()
+    {
+        var fake = new Fake { IgnoreLimits = true, RemoveCode = 3 };
+        var error = Assert.Throws<WipException>(() => new SandboxLifecycle(Settings(), fake.Run).Create("first"));
+        Assert.Contains("removing the unstarted container failed (exit 3); inspect status before recovery", error.Message);
+        Assert.DoesNotContain("will not help", error.Message);
         Assert.False(fake.Ran("start"));
     }
 
