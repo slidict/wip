@@ -304,6 +304,13 @@ public sealed partial class SandboxSettings
             // WSLC rejects less at create time; refusing here names the bound before anything runs.
             if (nanoCpus < MinimumNanoCpus)
                 throw new ConfigException($"{path}.cpus must be at least 0.01");
+            // WSLC converts --cpus through a double and truncates, so some decimals are recorded
+            // one nanocpu short (1.005 -> 1004999999). wip compares exactly, so such a value
+            // could never be verified; refuse it here rather than at every create.
+            if (WslcNanoCpus(cpus!) is var recorded && recorded != nanoCpus)
+                throw new ConfigException(
+                    $"{path}.cpus '{cpus}' cannot be verified: WSLC would record {recorded} nanocpus instead of {nanoCpus}"
+                    + (RoundTrippingNeighbour(cpus!) is { } neighbour ? $"; use a nearby value that it records exactly, such as '{neighbour}'" : ""));
         }
         if (block.ContainsKey("memory"))
         {
@@ -331,6 +338,32 @@ public sealed partial class SandboxSettings
         if (!match.Success) return null;
         var value = long.Parse(match.Groups[1].Value) * 1_000_000_000L + long.Parse(match.Groups[2].Value.PadRight(9, '0'));
         return value > 0 ? value : null;
+    }
+
+    /// <summary>What WSLC 3.0.5 records for <c>--cpus</c>: the value as a double, times 1e9, truncated (measured).</summary>
+    internal static long WslcNanoCpus(string cpus) =>
+        (long)Math.Truncate(double.Parse(cpus, System.Globalization.NumberStyles.AllowDecimalPoint, System.Globalization.CultureInfo.InvariantCulture) * 1e9);
+
+    /// <summary>
+    /// The closest value with the same number of decimal places that WSLC records exactly and
+    /// that is still at least the minimum, found by moving the last digit; null if none is.
+    /// </summary>
+    private static string? RoundTrippingNeighbour(string cpus)
+    {
+        var places = cpus.Contains('.') ? cpus.Length - cpus.IndexOf('.') - 1 : 0;
+        var step = (long)Math.Pow(10, 9 - places);
+        var exact = NanoCpus(cpus)!.Value;
+        for (var k = 1; k <= 9; k++)
+        {
+            foreach (var candidate in new[] { exact + k * step, exact - k * step })
+            {
+                if (candidate < MinimumNanoCpus) continue;
+                var text = (candidate / 1_000_000_000L).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    + (places > 0 ? "." + (candidate % 1_000_000_000L).ToString("D9", System.Globalization.CultureInfo.InvariantCulture)[..places] : "");
+                if (WslcNanoCpus(text) == candidate) return text;
+            }
+        }
+        return null;
     }
 
     internal static long? MemoryBytes(string text)

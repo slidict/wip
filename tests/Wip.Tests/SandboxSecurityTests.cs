@@ -82,6 +82,31 @@ public class SandboxSecurityTests
         Assert.Contains($"sandboxes.first.resources.{message}", Assert.Throws<ConfigException>(() => Settings("\n    resources:\n      " + value)).Message);
 
     [Theory]
+    [InlineData("1.005", 1_004_999_999L)]
+    [InlineData("2.01", 2_009_999_999L)]
+    public void CpusThatWslcWouldRecordDifferentlyAreRejectedWithANeighbourThatRoundTrips(string cpus, long recorded)
+    {
+        var error = Assert.Throws<ConfigException>(() => Settings($"\n    resources:\n      cpus: '{cpus}'"));
+        Assert.Contains($"sandboxes.first.resources.cpus '{cpus}' cannot be verified: WSLC would record {recorded} nanocpus", error.Message);
+        var neighbour = System.Text.RegularExpressions.Regex.Match(error.Message, "such as '([0-9.]+)'").Groups[1].Value;
+        Assert.NotEqual("", neighbour);
+        var accepted = First($"\n    resources:\n      cpus: '{neighbour}'").Resources!;
+        Assert.Equal(SandboxSettings.WslcNanoCpus(neighbour), accepted.NanoCpus);
+    }
+
+    [Theory]
+    [InlineData("0.3", 300_000_000L)]
+    [InlineData("1.5", 1_500_000_000L)]
+    [InlineData("0.123456789", 123_456_789L)]
+    [InlineData("0.29", 290_000_000L)]
+    [InlineData("3.3", 3_300_000_000L)]
+    public void CpusThatRoundTripThroughWslcAreAccepted(string cpus, long nanoCpus)
+    {
+        Assert.Equal(nanoCpus, SandboxSettings.WslcNanoCpus(cpus));
+        Assert.Equal(nanoCpus, First($"\n    resources:\n      cpus: '{cpus}'").Resources!.NanoCpus);
+    }
+
+    [Theory]
     [InlineData("resources", "cpus", "0.5")]
     [InlineData("resources", "memory", "512m")]
     [InlineData("security", "user", "1000")]

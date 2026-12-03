@@ -39,6 +39,11 @@ Both blocks are optional, and each needs at least one of its keys.
 
 - `cpus` must be at least `0.01` and `memory` at least `6m` (6291456 bytes, in any unit):
   WSLC rejects less, so the configuration is refused when it loads.
+- WSLC converts `cpus` through a binary floating-point number and truncates, so some decimals
+  are recorded one nanocpu short: `1.005` becomes `1004999999`. Such a value could never be
+  verified, so it is refused when the configuration loads, with what WSLC would record and a
+  nearby value that it records exactly (`1.006` here). Most values, such as `0.3`, `1.5` or
+  `0.123456789`, are recorded exactly.
 - `cpus` and `user` must be quoted: `cpus: 1.5` loads as a number and is rejected with a
   message saying so.
 - `user` must be numeric. A name like `nobody` resolves through each image's own
