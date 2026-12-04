@@ -27,6 +27,7 @@ someone's terminal.
 | `wip down` | exit 0; the container is gone from `wslc list --all` |
 | sandbox command override | a one-shot CMD image remains running with a declared command; without it, create reports failure and the container exits |
 | sandbox resource and privilege limits | `sandbox-security.ps1`: inspect records the declared CPU, memory, user and dropped capabilities; inside the container `cpu.max`, `memory.max`, `id -u` and the capability masks agree; `chown` fails without `CAP_CHOWN` after working on a control sandbox; the limits survive stop and resume; an owned container without them is refused until destroyed and recreated |
+| egress gateway | `egress-gateway.ps1`: with a gateway built from `gateway/` (and a delayed variant) passed through `WIP_EGRESS_GATEWAY_IMAGE`, internet TCP and the declared resolver work; another resolver, the host's addresses, another network's container, the uplink gateway, `169.254.169.254`, the gateway's own ports and the discovered public address are blocked; route changes fail inside the sandbox; nothing leaves while the gateway is stopped (and `exec` is refused), before a delayed gateway has applied its rules, or after a restart until it is verified; a failing discovery URL blocks egress and refuses the start; an overlapping subnet is refused |
 | lightweight security scan | the engine scans an internal HTTP target, collects its report and omitted-check data, and records zero successful external probes |
 
 ## Running it locally

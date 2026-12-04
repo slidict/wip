@@ -59,7 +59,19 @@ Check status and, if necessary, destroy the dedicated sandbox before retrying no
 | exec | Requires a running container; preserve exit code | Error; never create implicitly |
 | exec --interactive | Requires a running container; attach stdin (`-i`, plus `-t` with a terminal), no deadline, preserve exit code | Error; never create implicitly |
 | attach | Requires a running container; join the main process's streams, no argv, no deadline, preserve its exit code | Error; never create implicitly |
+| create on an [egress network](sandbox-egress-gateway.md) | Check subnet overlap and verify the gateway before starting the sandbox. A repeated create preserves an already-running gateway if an unrelated operation fails | Create and verify both networks and the gateway, then create the sandbox with `NET_ADMIN` and `NET_RAW` dropped |
+| stop on an egress network | Stop the sandbox before its gateway | Stop any owned gateway |
+| destroy on an egress network | Remove the sandbox, then its gateway and both owned networks | Remove any owned gateway and networks |
+| exec or exec --interactive on an egress network | Verify the running sandbox and gateway before executing. A stopped or unverified gateway causes an error | Error |
+| attach on an egress network | Verify the running sandbox and gateway before attaching. A stopped or unverified gateway causes an error | Error |
+| report relay on an egress network | Verify the running sandbox and gateway before reading the report. A stopped or unverified gateway causes an error | Error |
 | create, exec, attach with declared `resources:` / `security:` | Verify the recorded limits; a mismatch, including a container created before the declaration, is refused with destroy-then-create advice. See [resource and privilege limits](sandbox-security.md) | Create without starting, verify every declared limit with inspect, then start; a container where WSLC did not record a value is removed without starting |
+
+When an egress sandbox create fails, wip first attempts to stop a sandbox started by that call.
+If it cannot confirm the sandbox has stopped, it reports that and still proceeds with gateway
+rollback. It removes fresh egress resources once it confirms the sandbox is absent. An egress
+verification failure stops the gateway even if it was already running. If ownership or cleanup
+cannot be confirmed, wip reports what remains unconfirmed.
 
 `list` takes no name: it reports the declared set, which wip already knows, so callers do not
 have to enumerate names and loop over `status`. One sandbox whose status cannot be read does

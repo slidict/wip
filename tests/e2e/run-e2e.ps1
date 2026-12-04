@@ -464,6 +464,9 @@ try {
     . (Join-Path $PSScriptRoot 'sandbox-security.ps1')
     Invoke-SandboxSecurityE2E -Namespace $sandboxNamespace
 
+    . (Join-Path $PSScriptRoot 'egress-gateway.ps1')
+    Invoke-EgressGatewayE2E -Namespace $sandboxNamespace
+
     . (Join-Path $PSScriptRoot 'security-scan.ps1')
     $resolvedScanHarness = Resolve-Path -LiteralPath $ScanHarness -ErrorAction SilentlyContinue
     if (-not $resolvedScanHarness) { throw "scan harness not found at '$ScanHarness'; publish tests/e2e/ScanHarness/ScanHarness.csproj first" }

@@ -1,0 +1,5 @@
+# Use the local gateway tag. BuildKit treats a bare image ID as a registry reference.
+FROM egress-gateway-tag
+# Wait until the test releases this start. Consume the release before exec so the next
+# start waits again, without changing the gateway's behavior after it starts.
+ENTRYPOINT ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while [ ! -f /run/wip-egress-release ]; do sleep 1 & wait $!; done; rm -f /run/wip-egress-release && exec /usr/local/sbin/wip-egress-gateway"]

@@ -25,6 +25,34 @@ networks:
     internal: true
   - name: scan-other
     internal: true
+  # Egress gateway networks (egress-gateway.ps1), one per sandbox. The subnets sit in a /16
+  # nothing else on the runner uses; egress-overlap's is taken by a network the test creates.
+  - name: egress-web
+    internal: false
+    egress:
+      subnet: 10.231.0.0/24
+      uplink_subnet: 10.231.1.0/24
+      dns: [1.1.1.1]
+      public_address:
+        discovery: [https://api.ipify.org]
+        interval: 30
+  - name: egress-failing
+    internal: false
+    egress:
+      subnet: 10.231.2.0/24
+      uplink_subnet: 10.231.3.0/24
+      dns: [1.1.1.1]
+      public_address:
+        # Nothing listens there, so discovery fails at once and the gateway stays blocked.
+        discovery: ['https://127.0.0.1:9/']
+  - name: egress-overlap
+    internal: false
+    egress:
+      subnet: 10.231.4.0/24
+      uplink_subnet: 10.231.5.0/24
+      dns: [1.1.1.1]
+      public_address:
+        discovery: []
 sandboxes:
   - name: fixture
     image: wip-e2e:latest
@@ -72,6 +100,15 @@ sandboxes:
     image: wip-e2e:latest
     resources:
       cpus: '0.25'
+  - name: egress-agent
+    image: wip-e2e:latest
+    network: egress-web
+  - name: egress-blocked
+    image: wip-e2e:latest
+    network: egress-failing
+  - name: egress-overlapping
+    image: wip-e2e:latest
+    network: egress-overlap
 mode: container
 wslc:
   command: auto
