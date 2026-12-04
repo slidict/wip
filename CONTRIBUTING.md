@@ -71,7 +71,13 @@ type matters even for small changes.
 
 [`Directory.Build.props`](Directory.Build.props) is the single source of truth for the version.
 Maintainers update it via the "Bump Version" GitHub Actions workflow; you don't need to bump it
-yourself in a PR.
+yourself in a PR. The default `auto` mode checks Conventional Commits since the last version
+change. A `!` in the header or a `BREAKING CHANGE:` footer gives a major bump, `feat` gives a
+minor bump, and everything else gives a patch bump. A manual level overrides this decision.
+
+Use `!` or a `BREAKING CHANGE:` footer only for changes that break existing users of the
+configuration, CLI, or documented behaviour. Internal refactors and tests do not qualify.
+One breaking marker makes the next release a major version.
 
 ## Pull requests
 
