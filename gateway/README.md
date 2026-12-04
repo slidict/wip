@@ -21,3 +21,7 @@ The entrypoint validates the inputs, finds and renames the two interfaces, drops
 After exposure and each refresh, the entrypoint replaces `/run/wip-egress/state` atomically. The file contains `status=active|blocked`, `discovery=enabled|disabled`, `public=<space-separated addresses>`, and `updated=<epoch seconds>`. With discovery disabled, status is active and the public address list is empty.
 
 The egress gateway workflow builds and scans the amd64 and arm64 images and smoke-tests amd64. Publishing from `main` creates a multi-platform image tagged `sha-<full commit SHA>`. Pin the digest reference printed in the workflow summary. The scheduled scan checks the image pinned in wip's source.
+
+## Updates
+
+Dependabot proposes updates to the base image. Each build refreshes the installed packages with `apk upgrade`. The weekly scan of the pinned digest fails when it finds a new fixable HIGH or CRITICAL vulnerability. To refresh the gateway, merge a base image update or dispatch the workflow on `main`, then pin the new verified digest in wip's source.
