@@ -17,8 +17,14 @@ uplink_gateway=10.231.1.1
 resolver=1.1.1.1
 discovery_url=https://api.ipify.org
 probe_port=18080
+host_probe_port=18081
+host_listener_pid=
 
 cleanup() {
+    if [[ -n $host_listener_pid ]]; then
+        kill "$host_listener_pid" 2>/dev/null || true
+        wait "$host_listener_pid" 2>/dev/null || true
+    fi
     docker rm -f "$client" "$gateway" "$other" >/dev/null 2>&1 || true
     docker network rm "$sandbox" "$uplink" "$other_network" >/dev/null 2>&1 || true
 }
@@ -149,10 +155,38 @@ assert_blocked_tcp() {
     fi
 }
 
+assert_host_blocked() {
+    local address=$1 attempt
+    for ((attempt = 0; attempt < 10; attempt++)); do
+        kill -0 "$host_listener_pid" 2>/dev/null ||
+            fail "host listener failed to start on port $host_probe_port"
+        if tcp "$gateway" "$address" "$host_probe_port"; then
+            assert_blocked_tcp "$address" "$host_probe_port"
+            return
+        fi
+        sleep 1
+    done
+    fail "gateway could not reach the host listener at $address:$host_probe_port"
+}
+
 assert_egress() {
     tcp "$client" "$resolver" 443 || fail "public TCP failed"
     docker exec "$client" timeout 10 nslookup example.com || fail "configured DNS failed"
 }
+
+python3 - "$host_probe_port" <<'PY' &
+import socket
+import sys
+
+with socket.socket() as listener:
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("0.0.0.0", int(sys.argv[1])))
+    listener.listen()
+    while True:
+        connection, _ = listener.accept()
+        connection.close()
+PY
+host_listener_pid=$!
 
 docker network create -o com.docker.network.bridge.inhibit_ipv4=true \
     -o com.docker.network.bridge.enable_ip_masquerade=false \
@@ -197,8 +231,9 @@ for address in "$next_hop" "$sandbox_address" "$uplink_address"; do
 done
 tcp "$other" "$other_address" "$probe_port" || fail "other bridge listener is unavailable"
 assert_blocked_tcp "$other_address" "$probe_port"
-assert_blocked_tcp 10.231.1.1 "$probe_port"
-assert_blocked_tcp 172.17.0.1 "$probe_port"
+assert_host_blocked "$uplink_gateway"
+assert_host_blocked 172.17.0.1
+# The test does not control this endpoint. This extra probe alone cannot prove filtering.
 assert_blocked_tcp 169.254.169.254 80
 
 # The Docker DNS stub listens on the client's loopback.
