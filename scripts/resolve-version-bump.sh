@@ -10,25 +10,46 @@ fi
 base=$(git rev-parse --verify --end-of-options "$1^{commit}") || exit 1
 head=$(git rev-parse --verify --end-of-options "$2^{commit}") || exit 1
 
+breaking_footer() {
+  local line last_paragraph_breaks=1 blank=1
+  while IFS= read -r line; do
+    if [[ $line =~ ^[[:space:]]*$ ]]; then
+      blank=1
+      continue
+    fi
+    if (( blank )); then
+      last_paragraph_breaks=1
+      blank=0
+    fi
+    if [[ $line =~ ^BREAKING[\ -]CHANGE: ]]; then
+      last_paragraph_breaks=0
+    fi
+  done <<< "$1"
+  return "$last_paragraph_breaks"
+}
+
 resolve_bump() {
-  local sha parents header body rank
+  local sha parents header body rank merge
   local seen=0 highest=1 count=0
   local -a levels=(ignored patch minor major) deciding=()
   local breaking_header='^[a-z]+(\([^)]*\))?!: '
   local feature_header='^feat(\([^)]*\))?: '
   local conventional_header='^[a-z]+(\([^)]*\))?: '
-  local breaking_body=$'(^|\n)BREAKING[ -]CHANGE:'
+  local bookkeeping='^Merge pull request #[0-9]+ from [^/[:space:]]+/(bump-version-v|update-scoop-v)[^[:space:]]+$'
 
   while IFS= read -r -d '' sha &&
         IFS= read -r -d '' parents &&
         IFS= read -r -d '' header &&
         IFS= read -r -d '' body; do
-    seen=1
+    merge=0
     if [[ $parents == *' '* ]]; then
+      [[ $header =~ $bookkeeping ]] && continue
+      merge=1
       header=${body%%$'\n'*}
     fi
+    seen=1
 
-    if [[ $header =~ $breaking_header || $body =~ $breaking_body ]]; then
+    if [[ $header =~ $breaking_header ]] || { (( ! merge )) && breaking_footer "$body"; }; then
       rank=3
     elif [[ $header =~ $feature_header ]]; then
       rank=2
@@ -65,4 +86,4 @@ resolve_bump() {
 }
 
 # NUL delimiters preserve the commit text while separating the fields and records.
-git log -z --format='%h%x00%P%x00%s%x00%b' "$base..$head" -- | resolve_bump
+git log --first-parent -z --format='%h%x00%P%x00%s%x00%b' "$base..$head" -- | resolve_bump

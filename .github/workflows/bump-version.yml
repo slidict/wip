@@ -31,6 +31,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          fetch-tags: true
           persist-credentials: false
 
       # Directory.Build.props is the single source of truth for the version: the SDK stamps
@@ -52,13 +53,18 @@ jobs:
           level=$BUMP
           decision=$(mktemp "$RUNNER_TEMP/wip-version-decision.XXXXXX")
           if [ "$BUMP" = auto ]; then
-            base=$(git log -1 --format=%H -G '<Version>' -- Directory.Build.props)
+            tag=v$current
+            if ! base=$(git rev-parse --verify "refs/tags/$tag^{commit}" 2>/dev/null) ||
+              ! git merge-base --is-ancestor "$base" HEAD; then
+              printf 'No release tag %s was found in the current history. Run the workflow with a manual level.\n' "$tag" >&2
+              exit 1
+            fi
             if resolution=$(bash scripts/resolve-version-bump.sh "$base" HEAD); then
               level=${resolution%%$'\n'*}
             else
               status=$?
               if [ "$status" -eq 2 ]; then
-                echo "no commits since the last version change" >&2
+                printf 'nothing to release since %s\n' "$tag" >&2
               fi
               exit "$status"
             fi

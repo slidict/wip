@@ -71,9 +71,11 @@ type matters even for small changes.
 
 [`Directory.Build.props`](Directory.Build.props) is the single source of truth for the version.
 Maintainers update it via the "Bump Version" GitHub Actions workflow; you don't need to bump it
-yourself in a PR. The default `auto` mode checks Conventional Commits since the last version
-change. A `!` in the header or a `BREAKING CHANGE:` footer gives a major bump, `feat` gives a
-minor bump, and everything else gives a patch bump. A manual level overrides this decision.
+yourself in a PR. The default `auto` mode checks Conventional Commits since the last release
+tag. Only pull request titles and direct commits on `main` count. Commits inside a pull request
+and version bump or Scoop update merges are ignored. A `!` in a title or direct commit header,
+or a `BREAKING CHANGE:` footer in a direct commit, gives a major bump. `feat` gives a minor bump.
+Other changes give a patch bump. A manual level overrides this decision.
 
 Use `!` or a `BREAKING CHANGE:` footer only for changes that break existing users of the
 configuration, CLI, or documented behaviour. Internal refactors and tests do not qualify.
