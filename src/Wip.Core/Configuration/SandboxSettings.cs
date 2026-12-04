@@ -31,6 +31,16 @@ public sealed record VolumeDefinition(string Name, bool Persistent, string Mount
 /// </param>
 public sealed record NetworkDefinition(string Name, bool Internal);
 
+/// <param name="Cpus">The declared value, passed to <c>--cpus</c> as written.</param>
+/// <param name="NanoCpus">The same value in billionths of a CPU, as inspect records it.</param>
+/// <param name="Memory">The declared value, passed to <c>-m</c> as written.</param>
+/// <param name="MemoryBytes">The same value in bytes, as inspect records it.</param>
+public sealed record SandboxResources(string? Cpus, long? NanoCpus, string? Memory, long? MemoryBytes);
+
+/// <param name="User">Numeric <c>uid</c> or <c>uid:gid</c>, passed to <c>-u</c> and compared verbatim.</param>
+/// <param name="CapDrop">Canonical capability names (upper case, no <c>CAP_</c> prefix) or <c>ALL</c>.</param>
+public sealed record SandboxSecurity(string? User, IReadOnlyList<string>? CapDrop);
+
 /// <param name="ReportRelay">
 /// Opt-in: execs export the report FIFO's path so the sandbox's CLI can report agent state
 /// through <see cref="Execution.ReportRelay"/>. Off unless declared.
@@ -45,6 +55,11 @@ public sealed record NetworkDefinition(string Name, bool Internal);
 /// the image's default command; an explicitly empty list is invalid.
 /// </param>
 /// <param name="Entrypoint">Optional executable override; arguments are supplied by Command.</param>
+/// <param name="Resources">
+/// Opt-in CPU and memory limits, enforced by the backend outside the container. Null asserts
+/// nothing, so a sandbox without the block runs and is verified exactly as before.
+/// </param>
+/// <param name="Security">Opt-in user and dropped capabilities; null asserts nothing.</param>
 public sealed record SandboxDefinition(
     string Name,
     string Image,
@@ -52,7 +67,9 @@ public sealed record SandboxDefinition(
     bool ReportRelay = false,
     string? Network = null,
     IReadOnlyList<string>? Command = null,
-    string? Entrypoint = null);
+    string? Entrypoint = null,
+    SandboxResources? Resources = null,
+    SandboxSecurity? Security = null);
 
 /// <summary>Declarative resources only; loading never creates, mounts or deletes resources.</summary>
 public sealed partial class SandboxSettings
@@ -102,6 +119,7 @@ public sealed partial class SandboxSettings
         var networksByName = new Dictionary<string, NetworkDefinition>(StringComparer.Ordinal);
         foreach (var item in Sequence(raw, "networks"))
         {
+            RejectUnsupported(item, "networks", ["egress"], named: true);
             var entry = Entry(item, "networks", "name", "internal");
             var name = Name(entry, "networks");
             if (entry.GetValueOrDefault("internal") is not bool isInternal)
@@ -115,7 +133,8 @@ public sealed partial class SandboxSettings
         var sandboxNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in Sequence(raw, "sandboxes"))
         {
-            var entry = Entry(item, "sandboxes", "name", "image", "volumes", "report_relay", "network", "command", "entrypoint");
+            RejectUnsupported(item, "sandboxes", UnsupportedControls.Keys, named: true);
+            var entry = Entry(item, "sandboxes", "name", "image", "volumes", "report_relay", "network", "command", "entrypoint", "resources", "security");
             var name = Name(entry, "sandboxes");
             if (!sandboxNames.Add(name)) throw new ConfigException($"Duplicate sandbox name: {name}");
             var image = Text(entry, "image", $"sandboxes.{name}");
@@ -148,7 +167,8 @@ public sealed partial class SandboxSettings
                 if (!networkDef.Internal)
                     throw new ConfigException($"sandboxes.{name} references network {network}, which is not internal");
             }
-            sandboxes.Add(new SandboxDefinition(name, image, references.AsReadOnly(), reportRelay, network, ReadCommand(entry, name), ReadEntrypoint(entry, name)));
+            sandboxes.Add(new SandboxDefinition(name, image, references.AsReadOnly(), reportRelay, network, ReadCommand(entry, name), ReadEntrypoint(entry, name),
+                ReadResources(entry, name), ReadSecurity(entry, name)));
         }
         string? resourceNamespace = null;
         if (volumes.Count > 0 || networks.Count > 0 || sandboxes.Count > 0 || raw.ContainsKey("resource_namespace"))
@@ -193,9 +213,203 @@ public sealed partial class SandboxSettings
             if (s.Network is { } network) mapping["network"] = network;
             if (s.Entrypoint is { } entrypoint) mapping["entrypoint"] = entrypoint;
             if (s.Command is { } command) mapping["command"] = command.Cast<object?>().ToList();
+            // Emitted only when declared, and only the keys declared, so sandboxes without
+            // limits normalize exactly as before.
+            if (s.Resources is { } resources)
+            {
+                var block = RubyValue.NewMapping();
+                if (resources.Cpus is { } cpus) block["cpus"] = cpus;
+                if (resources.Memory is { } memory) block["memory"] = memory;
+                mapping["resources"] = block;
+            }
+            if (s.Security is { } security)
+            {
+                var block = RubyValue.NewMapping();
+                if (security.User is { } user) block["user"] = user;
+                if (security.CapDrop is { } capDrop) block["cap_drop"] = capDrop.Cast<object?>().ToList();
+                mapping["security"] = block;
+            }
             return (object?)mapping;
         }).ToList();
         return result;
+    }
+
+    /// <summary>
+    /// Controls WSLC cannot enforce, rejected by name whatever their value. Accepting
+    /// <c>false</c> would add nothing and leave a key that reads as configurable; accepting
+    /// anything else would read as a restriction that is not there. Measured on WSLC 3.0.5.
+    /// </summary>
+    private static readonly Dictionary<string, string> UnsupportedControls = new(StringComparer.Ordinal)
+    {
+        ["read_only_root"] = "WSLC create has no --read-only, so the root filesystem stays writable",
+        ["writable_paths"] = "writable paths restrict nothing while the root filesystem is writable, and WSLC create has no --read-only",
+        ["tmpfs"] = "a tmpfs restricts nothing while the root filesystem is writable, and WSLC create has no --read-only",
+        ["no_new_privileges"] = "WSLC create has no --security-opt",
+        ["seccomp"] = "WSLC create has no --security-opt, so no seccomp profile can be applied",
+        ["pids_limit"] = "WSLC create has no --pids-limit, and --ulimit nproc counts processes per user ID across containers and does not bind root",
+        ["processes"] = "WSLC create has no --pids-limit, and --ulimit nproc counts processes per user ID across containers and does not bind root",
+        ["disk"] = "WSLC create has no --storage-opt",
+        ["swap"] = "WSLC cannot limit swap; resources.memory limits RAM only",
+        ["egress"] = "WSLC network create has no egress filtering; attach the sandbox to an internal network with network: instead",
+        ["cap_add"] = "it widens the sandbox's privileges; only security.cap_drop is supported",
+    };
+
+    // Linux capabilities as the kernel names them, without the CAP_ prefix.
+    private static readonly HashSet<string> Capabilities = new(StringComparer.Ordinal)
+    {
+        "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP",
+        "LINUX_IMMUTABLE", "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER",
+        "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE",
+        "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP",
+        "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF",
+        "CHECKPOINT_RESTORE",
+    };
+
+    /// <param name="named">
+    /// A sequence entry identified by its own <c>name</c>. A block such as <c>resources:</c> is
+    /// already identified by its path, so a <c>name</c> key inside it must not move the location.
+    /// </param>
+    private static void RejectUnsupported(object? value, string path, IEnumerable<string> keys, bool named = false)
+    {
+        if (RubyValue.AsMapping(value) is not { } entry) return;
+        var label = named && entry.GetValueOrDefault("name") is string name && ResourceName().IsMatch(name) ? $"{path}.{name}" : path;
+        foreach (var key in keys)
+        {
+            if (entry.ContainsKey(key))
+                throw new ConfigException($"{label}.{key} is not supported: {UnsupportedControls[key]}");
+        }
+    }
+
+    private static OrderedDictionary<string, object?>? Block(OrderedDictionary<string, object?> entry, string key, string path, params string[] keys)
+    {
+        if (!entry.ContainsKey(key)) return null;
+        RejectUnsupported(entry[key], path, UnsupportedControls.Keys);
+        var block = Entry(entry[key], path, keys);
+        if (block.Count == 0) throw new ConfigException($"{path} must declare at least one of {string.Join(", ", keys)}");
+        return block;
+    }
+
+    private static SandboxResources? ReadResources(OrderedDictionary<string, object?> entry, string name)
+    {
+        var path = $"sandboxes.{name}.resources";
+        if (Block(entry, "resources", path, "cpus", "memory") is not { } block) return null;
+        string? cpus = null, memory = null;
+        long? nanoCpus = null, memoryBytes = null;
+        if (block.ContainsKey("cpus"))
+        {
+            cpus = block["cpus"] as string;
+            nanoCpus = cpus is null ? null : NanoCpus(cpus);
+            if (nanoCpus is null)
+                throw new ConfigException($"{path}.cpus must be a quoted decimal string greater than 0 with at most 9 fractional digits, as in '1.5'");
+            // WSLC rejects less at create time; refusing here names the bound before anything runs.
+            if (nanoCpus < MinimumNanoCpus)
+                throw new ConfigException($"{path}.cpus must be at least 0.01");
+            // WSLC converts --cpus through a double and truncates, so some decimals are recorded
+            // one nanocpu short (1.005 -> 1004999999). wip compares exactly, so such a value
+            // could never be verified; refuse it here rather than at every create.
+            if (WslcNanoCpus(cpus!) is var recorded && recorded != nanoCpus)
+                throw new ConfigException(
+                    $"{path}.cpus '{cpus}' cannot be verified: WSLC would record {recorded} nanocpus instead of {nanoCpus}"
+                    + (RoundTrippingNeighbour(cpus!) is { } neighbour ? $"; use a nearby value that it records exactly, such as '{neighbour}'" : ""));
+        }
+        if (block.ContainsKey("memory"))
+        {
+            memory = block["memory"] as string;
+            memoryBytes = memory is null ? null : MemoryBytes(memory);
+            if (memoryBytes is null)
+                throw new ConfigException($"{path}.memory must be a positive integer followed by b, k, m or g (binary units), as in 512m");
+            if (memoryBytes < MinimumMemoryBytes)
+                throw new ConfigException($"{path}.memory must be at least 6m (6291456 bytes)");
+        }
+        return new(cpus, nanoCpus, memory, memoryBytes);
+    }
+
+    // The smallest values WSLC accepts for --cpus and -m.
+    private const long MinimumNanoCpus = 10_000_000L;
+    private const long MinimumMemoryBytes = 6L * 1024 * 1024;
+
+    /// <summary>
+    /// Exact decimal to billionths, without going through a float. Anchored with <c>\z</c>, so a
+    /// trailing newline is rejected rather than passed to the backend.
+    /// </summary>
+    internal static long? NanoCpus(string text)
+    {
+        var match = Regex.Match(text, @"^([0-9]{1,9})(?:\.([0-9]{1,9}))?\z", RegexOptions.CultureInvariant);
+        if (!match.Success) return null;
+        var value = long.Parse(match.Groups[1].Value) * 1_000_000_000L + long.Parse(match.Groups[2].Value.PadRight(9, '0'));
+        return value > 0 ? value : null;
+    }
+
+    /// <summary>What WSLC 3.0.5 records for <c>--cpus</c>: the value as a double, times 1e9, truncated (measured).</summary>
+    internal static long WslcNanoCpus(string cpus) =>
+        (long)Math.Truncate(double.Parse(cpus, System.Globalization.NumberStyles.AllowDecimalPoint, System.Globalization.CultureInfo.InvariantCulture) * 1e9);
+
+    /// <summary>
+    /// The closest value with the same number of decimal places that WSLC records exactly and
+    /// that is still at least the minimum, found by moving the last digit; null if none is.
+    /// </summary>
+    private static string? RoundTrippingNeighbour(string cpus)
+    {
+        var places = cpus.Contains('.') ? cpus.Length - cpus.IndexOf('.') - 1 : 0;
+        var step = (long)Math.Pow(10, 9 - places);
+        var exact = NanoCpus(cpus)!.Value;
+        for (var k = 1; k <= 9; k++)
+        {
+            foreach (var candidate in new[] { exact + k * step, exact - k * step })
+            {
+                if (candidate < MinimumNanoCpus) continue;
+                var text = (candidate / 1_000_000_000L).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    + (places > 0 ? "." + (candidate % 1_000_000_000L).ToString("D9", System.Globalization.CultureInfo.InvariantCulture)[..places] : "");
+                if (WslcNanoCpus(text) == candidate) return text;
+            }
+        }
+        return null;
+    }
+
+    internal static long? MemoryBytes(string text)
+    {
+        var match = Regex.Match(text, @"^([1-9][0-9]{0,12})([bkmg])\z", RegexOptions.CultureInvariant);
+        if (!match.Success) return null;
+        var unit = match.Groups[2].Value switch { "b" => 1L, "k" => 1L << 10, "m" => 1L << 20, _ => 1L << 30 };
+        try { return checked(long.Parse(match.Groups[1].Value) * unit); }
+        catch (OverflowException) { return null; }
+    }
+
+    private static SandboxSecurity? ReadSecurity(OrderedDictionary<string, object?> entry, string name)
+    {
+        var path = $"sandboxes.{name}.security";
+        if (Block(entry, "security", path, "user", "cap_drop") is not { } block) return null;
+        string? user = null;
+        if (block.ContainsKey("user"))
+        {
+            user = block["user"] as string;
+            // Numeric only: a name resolves through the image's /etc/passwd, differently per
+            // image, and cannot be compared with what inspect records.
+            if (user is null || !NumericUser().IsMatch(user) || user.Split(':').Any(id => !uint.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) || n == uint.MaxValue))
+                throw new ConfigException($"{path}.user must be a quoted numeric uid or uid:gid, as in '1000:1000'");
+        }
+        List<string>? capDrop = null;
+        if (block.ContainsKey("cap_drop"))
+        {
+            var items = RubyValue.AsSequence(block["cap_drop"]);
+            if (items is null || items.Count == 0) throw new ConfigException($"{path}.cap_drop must be a nonempty sequence of capability names or [ALL]");
+            capDrop = [];
+            foreach (var item in items)
+            {
+                if (item is not string text) throw new ConfigException($"{path}.cap_drop entries must be capability names");
+                // Only the input is normalized: WSLC records the names verbatim, so wip passes
+                // the canonical spelling and then compares inspect against exactly that.
+                var canonical = text.ToUpperInvariant();
+                if (canonical.StartsWith("CAP_", StringComparison.Ordinal)) canonical = canonical[4..];
+                if (canonical != "ALL" && !Capabilities.Contains(canonical))
+                    throw new ConfigException($"{path}.cap_drop contains an unknown capability: {text}");
+                if (capDrop.Contains(canonical)) throw new ConfigException($"{path}.cap_drop repeats {canonical}");
+                capDrop.Add(canonical);
+            }
+            if (capDrop.Contains("ALL") && capDrop.Count > 1)
+                throw new ConfigException($"{path}.cap_drop must not combine ALL with other names; ALL already drops every capability");
+        }
+        return new(user, capDrop?.AsReadOnly());
     }
 
     // WSLC replaces only the executable; arguments belong in command, not a shell line.
@@ -311,6 +525,10 @@ public sealed partial class SandboxSettings
         if (!ResourceName().IsMatch(name)) throw new ConfigException($"{path}.name must match [a-z][a-z0-9_-]{{0,62}}");
         return name;
     }
+
+    // \z, not $: $ also matches before a final newline, which would let "1000\n" through to -u.
+    [GeneratedRegex(@"^(0|[1-9][0-9]{0,9})(:(0|[1-9][0-9]{0,9}))?\z", RegexOptions.CultureInvariant)]
+    private static partial Regex NumericUser();
 
     [GeneratedRegex("^[a-z][a-z0-9_-]{0,62}$", RegexOptions.CultureInvariant)]
     private static partial Regex ResourceName();

@@ -52,6 +52,26 @@ sandboxes:
   - name: shim-second
     image: wip-e2e:latest
     volumes: [shim-fixture]
+  # Declared limits (sandbox-security.ps1). sec-control declares none and is the baseline
+  # each blocked operation is first shown to work on.
+  - name: sec-control
+    image: wip-e2e:latest
+  - name: sec-limited
+    image: wip-e2e:latest
+    resources:
+      cpus: '0.5'
+      memory: 64m
+    security:
+      cap_drop: [ALL]
+  - name: sec-user
+    image: wip-e2e:latest
+    security:
+      user: '1000:1000'
+      cap_drop: [NET_RAW]
+  - name: sec-drift
+    image: wip-e2e:latest
+    resources:
+      cpus: '0.25'
 mode: container
 wslc:
   command: auto

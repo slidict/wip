@@ -26,6 +26,7 @@ someone's terminal.
 | `wip run` | exit 0, the marker is echoed, and the long-lived container is untouched |
 | `wip down` | exit 0; the container is gone from `wslc list --all` |
 | sandbox command override | a one-shot CMD image remains running with a declared command; without it, create reports failure and the container exits |
+| sandbox resource and privilege limits | `sandbox-security.ps1`: inspect records the declared CPU, memory, user and dropped capabilities; inside the container `cpu.max`, `memory.max`, `id -u` and the capability masks agree; `chown` fails without `CAP_CHOWN` after working on a control sandbox; the limits survive stop and resume; an owned container without them is refused until destroyed and recreated |
 | lightweight security scan | the engine scans an internal HTTP target, collects its report and omitted-check data, and records zero successful external probes |
 
 ## Running it locally

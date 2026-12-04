@@ -11,6 +11,16 @@ public sealed record SandboxCommandResult(int Code, string Output)
     public bool OutputLimitExceeded { get; init; }
 }
 public sealed record SandboxMount(string Type, string Name, string Destination);
+
+/// <summary>
+/// The limits <c>inspect</c> records for a container. A null field is one that could not be
+/// read, which never matches a declaration.
+/// </summary>
+/// <param name="NanoCpus"><c>HostConfig.NanoCpus</c>; 0 is unlimited.</param>
+/// <param name="Memory"><c>HostConfig.Memory</c> in bytes; 0 is unlimited.</param>
+/// <param name="User"><c>Config.User</c>; empty is the image's default user.</param>
+/// <param name="CapDrop"><c>HostConfig.CapDrop</c> as recorded; JSON null reads as empty.</param>
+public sealed record ContainerLimits(long? NanoCpus, long? Memory, string? User, IReadOnlyList<string>? CapDrop);
 public sealed record SandboxStatus(
     string Name,
     string BackendName,
@@ -37,6 +47,9 @@ public sealed record SandboxStatus(
 
     /// <summary>The source argv in Config.Entrypoint, or null when it cannot be read.</summary>
     public IReadOnlyList<string>? Entrypoint { get; init; }
+
+    /// <summary>The recorded resource and privilege limits; fields that cannot be read are null.</summary>
+    public ContainerLimits Limits { get; init; } = new(null, null, null, null);
 }
 
 /// <summary>How a backend invocation uses wip's own console.</summary>
@@ -116,7 +129,8 @@ public sealed class SandboxLifecycle(
         return new(name, backendName, inspectedId, state, mounts, ExtractNetworks(record), ExtractImage(record))
         {
             Command = ExtractArgv(record, "Cmd"),
-            Entrypoint = ExtractArgv(record, "Entrypoint")
+            Entrypoint = ExtractArgv(record, "Entrypoint"),
+            Limits = ExtractLimits(record)
         };
     }
 
@@ -143,6 +157,7 @@ public sealed class SandboxLifecycle(
             VerifyExistingMounts(name, existing, volumeDefs);
             VerifyExistingNetworks(name, existing, isolatedNetwork);
             VerifyExistingCommand(name, definition, existing);
+            VerifyLimits(name, definition, existing);
             if (existing.State == "running")
             {
                 if (volumeDefs.Count != 0 && volumes is not null)
@@ -162,18 +177,18 @@ public sealed class SandboxLifecycle(
         }
         else
         {
-            var runArgs = new List<string>
-            {
-                "run",
-                "--name", existing.BackendName,
-                "-d",
-                "--label", $"{OwnerLabel}={Identity(name)}",
-            };
+            // With limits declared, create without starting, so nothing runs until inspect has
+            // shown the backend recorded every one of them. Without, `run -d` exactly as before.
+            var limited = definition.Resources is not null || definition.Security is not null;
+            var runArgs = limited
+                ? new List<string> { "create", "--name", existing.BackendName, "--label", $"{OwnerLabel}={Identity(name)}" }
+                : new List<string> { "run", "--name", existing.BackendName, "-d", "--label", $"{OwnerLabel}={Identity(name)}" };
             if (isolatedNetwork is not null)
             {
                 runArgs.Add("--network");
                 runArgs.Add(isolatedNetwork);
             }
+            runArgs.AddRange(LimitOptions(definition));
             if (volumeDefs.Count != 0)
             {
                 if (volumes is null) throw new ConfigException($"Sandbox {name}: volume lifecycle is not configured; no container was created");
@@ -197,6 +212,16 @@ public sealed class SandboxLifecycle(
             var created = backend(runArgs, MutationTimeout, SandboxConsoleMode.Stream);
             // Even a failed/timed-out run can leave a container. Keep it for ownership-checked recovery.
             if (created.Code != 0) return created.Code;
+            if (limited)
+            {
+                var recorded = Status(name);
+                if (recorded.Id is null || recorded.State != "created")
+                    throw Failure(name, $"create did not leave a created container (state {recorded.State}); nothing was started, inspect status before recovery");
+                if (LimitMismatches(definition, recorded) is { } detail)
+                    throw Failure(name, RemoveUnstarted(name, recorded.Id, volumeDefs, detail));
+                var started = backend(["start", recorded.Id], MutationTimeout, SandboxConsoleMode.Stream);
+                if (started.Code != 0) return started.Code;
+            }
         }
         var current = Status(name);
         if (current.State != "running") throw Failure(name, "creation/start did not produce a running sandbox; inspect status and image CMD, then retry or destroy");
@@ -494,7 +519,8 @@ public sealed class SandboxLifecycle(
     /// The verified, running container's ID -- verified including its declared boundary.
     /// </summary>
     /// <remarks>
-    /// The network check lives here because this is the guard <see cref="Exec"/>,
+    /// The network check, and <see cref="VerifyLimits"/> for declared <c>resources:</c> and
+    /// <c>security:</c>, live here because this is the guard <see cref="Exec"/>,
     /// <see cref="CaptureReport"/>, <see cref="ExecArguments"/>, <see cref="ExecInteractive"/> and
     /// <see cref="Attach"/> all pass through. Create refuses a container that is not attached
     /// to exactly its declared network, but until this, nothing else did: a container made
@@ -508,6 +534,7 @@ public sealed class SandboxLifecycle(
         if (existing.Id is null || existing.State != "running") throw Failure(name, "sandbox is not running; run sandbox create first");
         var definition = Definition(name);
         VerifyExistingCommand(name, definition, existing);
+        VerifyLimits(name, definition, existing);
         if (definition.Network is { } networkName)
         {
             if (networks is null)
@@ -652,6 +679,103 @@ public sealed class SandboxLifecycle(
                 : "the declared command differs from Config.Cmd; run sandbox destroy, confirm absence, then sandbox create");
         }
     }
+
+    /// <summary>The backend options for the declared limits, in a fixed order; empty when none.</summary>
+    private static IEnumerable<string> LimitOptions(SandboxDefinition definition)
+    {
+        if (definition.Resources?.Cpus is { } cpus) { yield return "--cpus"; yield return cpus; }
+        if (definition.Resources?.Memory is { } memory) { yield return "-m"; yield return memory; }
+        if (definition.Security?.User is { } user) { yield return "-u"; yield return user; }
+        foreach (var capability in definition.Security?.CapDrop ?? []) { yield return "--cap-drop"; yield return capability; }
+    }
+
+    /// <summary>
+    /// Refuses an existing container whose recorded limits differ from the declared ones.
+    /// Undeclared asserts nothing, as with <c>network:</c>. A container created before a limit
+    /// was declared records none, which fails here, so it is refused rather than run or
+    /// entered without the restriction.
+    /// </summary>
+    private static void VerifyLimits(string name, SandboxDefinition definition, SandboxStatus status)
+    {
+        if (LimitMismatches(definition, status) is { } detail)
+            throw Failure(name, $"existing container does not carry the declared {detail}; run sandbox destroy, confirm absence, then sandbox create");
+    }
+
+    /// <summary>
+    /// A container wip has just created with the declared flags and WSLC did not record them.
+    /// It never started, so it is removed: left behind, the next create would read it as drift
+    /// and advise destroy-then-create, when creating again cannot change what WSLC records.
+    /// Its volumes are reconciled in the order <see cref="Destroy"/> uses: once while the
+    /// container still mounts them, which records an ephemeral volume's first use, and again
+    /// after removal, which then removes it rather than retaining it as never used.
+    /// </summary>
+    private string RemoveUnstarted(string name, string id, IReadOnlyList<VolumeDefinition> volumeDefs, string detail)
+    {
+        var message = $"WSLC did not record the declared {detail}; the restriction is unverified";
+        foreach (var vDef in volumeDefs)
+        {
+            var code = volumes?.Reconcile(vDef.Name) ?? 0;
+            if (code != 0) return $"{message}; reconciling volume {vDef.Name} before removal exited {code}, so the unstarted container was kept; inspect status before recovery";
+        }
+        var removed = backend(["remove", "-f", id], MutationTimeout, SandboxConsoleMode.Stream);
+        if (removed.Code != 0)
+            return $"{message}, and removing the unstarted container failed (exit {removed.Code}); inspect status before recovery";
+        if (Status(name).Id is not null)
+            return $"{message}, and the unstarted container still exists after removal; inspect status before recovery";
+        foreach (var vDef in volumeDefs)
+        {
+            var code = volumes?.Reconcile(vDef.Name) ?? 0;
+            if (code != 0) message += $"; reconciling volume {vDef.Name} exited {code}";
+        }
+        return $"{message}, so the container was removed without starting. Creating it again will not help";
+    }
+
+    /// <summary>Each declared limit the recorded values do not match, or null when all do or none is declared.</summary>
+    private static string? LimitMismatches(SandboxDefinition definition, SandboxStatus status)
+    {
+        if (definition.Resources is null && definition.Security is null) return null;
+        var limits = status.Limits;
+        var mismatches = new List<string>();
+        if (definition.Resources is { NanoCpus: { } nanoCpus } resources && limits.NanoCpus != nanoCpus)
+            mismatches.Add($"resources.cpus (declared {resources.Cpus}, inspected {(limits.NanoCpus is { } n ? FormatCpus(n) : "nothing")})");
+        if (definition.Resources is { MemoryBytes: { } bytes } memory && limits.Memory != bytes)
+            mismatches.Add($"resources.memory (declared {memory.Memory} = {bytes} bytes, inspected {(limits.Memory is { } m ? $"{m} bytes" : "nothing")})");
+        if (definition.Security?.User is { } user && limits.User != user)
+            mismatches.Add($"security.user (declared {user}, inspected {(limits.User is { } u ? $"'{u}'" : "nothing")})");
+        if (definition.Security?.CapDrop is { } capDrop &&
+            (limits.CapDrop is not { } recorded || !recorded.ToHashSet(StringComparer.Ordinal).SetEquals(capDrop) || recorded.Count != capDrop.Count))
+            mismatches.Add($"security.cap_drop (declared [{string.Join(", ", capDrop)}], inspected {(limits.CapDrop is { } c ? $"[{string.Join(", ", c)}]" : "nothing")})");
+        return mismatches.Count == 0 ? null : string.Join("; ", mismatches);
+    }
+
+    private static string FormatCpus(long nanoCpus) =>
+        (nanoCpus / 1_000_000_000L).ToString(System.Globalization.CultureInfo.InvariantCulture) +
+        (nanoCpus % 1_000_000_000L is var fraction and not 0 ? "." + fraction.ToString("D9", System.Globalization.CultureInfo.InvariantCulture).TrimEnd('0') : "");
+
+    private static ContainerLimits ExtractLimits(JsonElement record)
+    {
+        long? nanoCpus = null, memory = null;
+        IReadOnlyList<string>? capDrop = null;
+        if (record.TryGetProperty("HostConfig", out var host) && host.ValueKind == JsonValueKind.Object)
+        {
+            nanoCpus = Integer(host, "NanoCpus");
+            memory = Integer(host, "Memory");
+            if (host.TryGetProperty("CapDrop", out var drop))
+            {
+                if (drop.ValueKind == JsonValueKind.Null) capDrop = [];
+                else if (drop.ValueKind == JsonValueKind.Array && drop.EnumerateArray().All(e => e.ValueKind == JsonValueKind.String))
+                    capDrop = drop.EnumerateArray().Select(e => e.GetString()!).ToArray();
+            }
+        }
+        string? user = null;
+        if (record.TryGetProperty("Config", out var config) && config.ValueKind == JsonValueKind.Object &&
+            config.TryGetProperty("User", out var recordedUser) && recordedUser.ValueKind == JsonValueKind.String)
+            user = recordedUser.GetString();
+        return new(nanoCpus, memory, user, capDrop);
+    }
+
+    private static long? Integer(JsonElement record, string key) =>
+        record.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var number) ? number : null;
 
     private static IReadOnlyList<string>? ExtractArgv(JsonElement record, string property)
     {

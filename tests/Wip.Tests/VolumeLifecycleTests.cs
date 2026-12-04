@@ -57,6 +57,8 @@ public class VolumeLifecycleTests
         /// <summary>Backend name of the one sandbox this fake answers for, once <c>run</c> has created it.</summary>
         public string? Sandbox;
         public bool SandboxRunning;
+        /// <summary>The sandbox's state: <c>run</c> leaves it running, <c>create</c> created.</summary>
+        public string SandboxState = "running";
         /// <summary>Runs when the sandbox container appears, which is after its volume's status scan.</summary>
         public Action? OnSandboxRun;
         private int listCount;
@@ -79,7 +81,7 @@ public class VolumeLifecycleTests
             var record = new Dictionary<string, object>
             {
                 ["Id"] = containerId,
-                ["State"] = new { Status = ContainerState },
+                ["State"] = new { Status = containerId == "sandbox" ? SandboxState : ContainerState },
                 ["Mounts"] = Containers[containerId].Select(name => new { Type = "volume", Name = name }),
             };
             if (ContainerNames.TryGetValue(containerId, out var names)) record["Names"] = names;
@@ -108,7 +110,7 @@ public class VolumeLifecycleTests
                 // Its inspect takes the same shape as the scan's, so one record serves both and
                 // the sandbox stays in Containers, where a scan sees the volume it mounts.
                 if (Sandbox is not null && argv[0] == "list" && argv.Contains("--filter"))
-                    return new(0, SandboxRunning ? JsonSerializer.Serialize(new[] { new { ID = "sandbox", Names = new[] { Sandbox }, State = "running" } }) : "");
+                    return new(0, SandboxRunning ? JsonSerializer.Serialize(new[] { new { ID = "sandbox", Names = new[] { Sandbox }, State = SandboxState } }) : "");
                 if (argv[0] == "list") return new(0, JsonSerializer.Serialize(Containers.Keys.Select(id => new { ID = id, State = ContainerState })));
                 return new(0, ContainerInspectOutput ?? JsonSerializer.Serialize(argv.Skip(5).Select(Inspect)));
             }
@@ -118,9 +120,17 @@ public class VolumeLifecycleTests
             // Scoped to the sandbox, like the filtered list above: VolumeLifecycle.Sync starts the
             // mirror with run too, and registering that as the sandbox would present the mirror as
             // a foreign reference and invert the own-mirror semantics this class pins.
-            if (Sandbox is not null && argv[0] == "run" && MutationCode == 0)
+            // remove -f of the sandbox's own container, which a failed limit check issues.
+            if (Sandbox is not null && argv is ["remove", "-f", "sandbox"] && MutationCode == 0)
+            {
+                SandboxRunning = false;
+                Containers.Remove("sandbox");
+                return new(0, "");
+            }
+            if (Sandbox is not null && argv[0] is "run" or "create" && MutationCode == 0)
             {
                 SandboxRunning = true;
+                SandboxState = argv[0] == "create" ? "created" : "running";
                 // A created sandbox mounts the volume, so every later scan counts it as a
                 // reference. Registering it is what makes the usage marking realistic.
                 var mounted = argv.Where(a => a.StartsWith("type=volume,source=", StringComparison.Ordinal))
@@ -420,6 +430,51 @@ public class VolumeLifecycleTests
     /// moment and usage must stay unmarked; the reconcile after the container exists sees the
     /// sandbox's own mount and marks it, which is why the end state is used rather than empty.
     /// </summary>
+    /// <summary>
+    /// A fresh sandbox whose declared limits WSLC did not record is removed unstarted. Its
+    /// volumes are reconciled while it still mounts them, which records the ephemeral one's use,
+    /// and again after removal, which then removes it; reconciling only afterwards would see a
+    /// volume never used and retain it. The persistent one is kept either way.
+    /// </summary>
+    [Fact]
+    public void AnUnverifiedFreshSandboxIsRemovedAndItsEphemeralVolumeWithIt()
+    {
+        var settings = new Config(YamlLoader.LoadText("""
+            version: 1
+            resource_namespace: test
+            volumes:
+              - name: data
+                persistent: true
+                mount: /data
+              - name: scratch
+                persistent: false
+                mount: /scratch
+            sandboxes:
+              - name: first
+                image: fixture:latest
+                volumes: [data, scratch]
+                resources:
+                  cpus: '0.5'
+            """, allowAliases: false)).SandboxResources;
+        // The fake's inspect has no HostConfig, so the declared cpus is never recorded.
+        var fake = new Fake { Sandbox = SandboxLifecycle.BackendName("test", "first") }; var usage = new Usage();
+        var volumes = new VolumeLifecycle(settings, fake.Run, usage);
+        var sandboxes = new SandboxLifecycle(settings, fake.Run, volumes);
+
+        var error = Assert.Throws<WipException>(() => sandboxes.Create("first"));
+
+        Assert.Contains("WSLC did not record the declared resources.cpus", error.Message);
+        Assert.Contains("Creating it again will not help", error.Message);
+        Assert.Contains(fake.Calls, c => c is ["create", ..]);
+        Assert.DoesNotContain(fake.Calls, c => c is ["start", ..]);
+        var removal = fake.Calls.FindIndex(c => c is ["remove", "-f", "sandbox"]);
+        Assert.True(removal >= 0, "the unstarted container must be removed");
+        Assert.Equal("not found", sandboxes.Status("first").State);
+        Assert.Null(volumes.Status("scratch").BackendName);
+        Assert.NotNull(volumes.Status("data").BackendName);
+        Assert.StartsWith(VolumeLifecycle.BackendPrefix("test", "data"), fake.Volumes.Keys.Single(), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void SandboxCreateDuringOwnMirrorDoesNotMarkTheVolumeUsed()
     {
