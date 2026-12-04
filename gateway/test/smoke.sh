@@ -5,15 +5,15 @@ image=${1:?usage: smoke.sh IMAGE}
 alpine=alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
 fixture=$(dirname "${BASH_SOURCE[0]}")/rules.v4
 prefix=wip-egress-smoke-$$
-# Docker prefers the first network by name when gateway priorities tie.
-uplink=$prefix-a-uplink
-sandbox=$prefix-b-sandbox
+uplink=$prefix-b-uplink
+sandbox=$prefix-a-sandbox
 other_network=$prefix-c-other
 gateway=$prefix-gateway
 client=$prefix-client
 other=$prefix-other
 subnet=10.231.0.0/24
 next_hop=10.231.0.1
+uplink_gateway=10.231.1.1
 resolver=1.1.1.1
 discovery_url=https://api.ipify.org
 probe_port=18080
@@ -42,6 +42,7 @@ create_gateway() {
         --env "WIP_EGRESS_SUBNET=$gateway_subnet" \
         --env "WIP_EGRESS_ADDRESS=$next_hop" \
         --env WIP_EGRESS_UPLINK_SUBNET=10.231.1.0/24 \
+        --env "WIP_EGRESS_UPLINK_GATEWAY=$uplink_gateway" \
         --env "WIP_EGRESS_RULES=$rules" \
         --env "WIP_EGRESS_DISCOVERY=$discovery" \
         --env WIP_EGRESS_INTERVAL=30 "$image" >/dev/null
@@ -54,11 +55,15 @@ state_value() {
 }
 
 wait_ready() {
-    local attempt
+    local attempt default_route
     for ((attempt = 0; attempt < 60; attempt++)); do
         if docker exec "$gateway" ip -o -4 addr show dev wipin 2>/dev/null |
                 grep -F " $next_hop/24 " >/dev/null &&
                 state=$(docker exec "$gateway" cat /run/wip-egress/state 2>/dev/null); then
+            default_route=$(docker exec "$gateway" ip -4 route show default |
+                sed 's/[[:blank:]]*$//')
+            [[ $default_route == "default via $uplink_gateway dev wipout" ]] ||
+                fail "expected exactly one default route through wipout"
             return
         fi
         [[ $(docker inspect -f '{{.State.Running}}' "$gateway") == true ]] ||
@@ -127,7 +132,7 @@ assert_egress() {
 docker network create -o com.docker.network.bridge.inhibit_ipv4=true \
     -o com.docker.network.bridge.enable_ip_masquerade=false \
     --subnet "$subnet" --gateway "$next_hop" "$sandbox" >/dev/null
-docker network create --subnet 10.231.1.0/24 "$uplink" >/dev/null
+docker network create --subnet 10.231.1.0/24 --gateway "$uplink_gateway" "$uplink" >/dev/null
 docker network create --subnet 10.231.2.0/24 "$other_network" >/dev/null
 
 create_gateway "$subnet" ""

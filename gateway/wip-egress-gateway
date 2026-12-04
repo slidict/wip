@@ -30,6 +30,7 @@ function contains(subnet, address, parts, size) {
 
 subnet=${WIP_EGRESS_SUBNET:-}
 uplink_subnet=${WIP_EGRESS_UPLINK_SUBNET:-}
+uplink_gateway=${WIP_EGRESS_UPLINK_GATEWAY:-}
 address=${WIP_EGRESS_ADDRESS:-}
 discovery_urls=${WIP_EGRESS_DISCOVERY:-}
 interval=${WIP_EGRESS_INTERVAL:-}
@@ -40,12 +41,18 @@ validate_cidr() {
         END { exit (invalid || NR != 1) }'
 }
 
+validate_address() {
+    printf '%s\n' "$1" | awk -v subnet="$2" "$ipv4_awk"'
+        { if (NR != 1 || !contains(subnet, ipv4($0))) invalid = 1 }
+        END { exit (invalid || NR != 1) }'
+}
+
 validate_cidr "$subnet" || fail 'invalid WIP_EGRESS_SUBNET'
 validate_cidr "$uplink_subnet" || fail 'invalid WIP_EGRESS_UPLINK_SUBNET'
-printf '%s\n' "$address" | awk -v subnet="$subnet" "$ipv4_awk"'
-    { if (NR != 1 || !contains(subnet, ipv4($0))) invalid = 1 }
-    END { exit (invalid || NR != 1) }' ||
+validate_address "$address" "$subnet" ||
     fail 'WIP_EGRESS_ADDRESS must be an IPv4 address in WIP_EGRESS_SUBNET'
+validate_address "$uplink_gateway" "$uplink_subnet" ||
+    fail 'WIP_EGRESS_UPLINK_GATEWAY must be an IPv4 address in WIP_EGRESS_UPLINK_SUBNET'
 
 rules=$(printf '%s' "${WIP_EGRESS_RULES:-}" | base64 -d 2>/dev/null) ||
     fail 'WIP_EGRESS_RULES is not valid base64'
@@ -112,6 +119,13 @@ outbound=$(find_interface "$uplink_subnet") || fail 'expected one uplink interfa
 rename_interface "$inbound" wipin
 rename_interface "$outbound" wipout
 printf '%s\n' 'interfaces renamed'
+
+ip route replace default via "$uplink_gateway" dev wipout
+default_route=$(ip -4 route show default)
+default_route=$(printf '%s\n' "$default_route" | sed 's/[[:blank:]]*$//')
+[ "$default_route" = "default via $uplink_gateway dev wipout" ] ||
+    fail 'expected exactly one default route through wipout'
+printf '%s\n' 'default route set'
 
 for chain in INPUT FORWARD OUTPUT; do
     ip6tables -P "$chain" DROP

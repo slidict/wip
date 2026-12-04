@@ -7,6 +7,7 @@
 | `WIP_EGRESS_SUBNET` | Sandbox-side IPv4 CIDR |
 | `WIP_EGRESS_ADDRESS` | Next-hop IPv4 address within the sandbox subnet |
 | `WIP_EGRESS_UPLINK_SUBNET` | Uplink IPv4 CIDR |
+| `WIP_EGRESS_UPLINK_GATEWAY` | Default gateway IPv4 address within the uplink subnet |
 | `WIP_EGRESS_RULES` | Base64-encoded `iptables-restore` filter table defining `WIP-PUBLIC` |
 | `WIP_EGRESS_DISCOVERY` | Space-separated HTTPS endpoints returning public IPv4 addresses. Empty disables discovery. |
 | `WIP_EGRESS_INTERVAL` | Refresh interval in seconds, at least 30 when discovery is enabled |
