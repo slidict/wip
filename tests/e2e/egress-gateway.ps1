@@ -12,6 +12,7 @@ function Invoke-EgressGatewayE2E([string] $Namespace) {
     $builtImages = New-Object 'Collections.Generic.List[string]'
     $peer = $null
     $squat = $null
+    $gatewayContext = Join-Path $script:Workspace 'egress-gateway-build'
     $buildDirectory = Join-Path $script:Workspace 'egress-delayed-build'
     $previousOverride = $env:WIP_EGRESS_GATEWAY_IMAGE
 
@@ -120,12 +121,25 @@ function Invoke-EgressGatewayE2E([string] $Namespace) {
     # a probe that never ran exits non-zero too, and must not read as a blocked path.
     $unsupported = 'unrecognized option|invalid option|applet not found|: not found|(?m)^Usage:|BusyBox v'
 
-    function Invoke-Probe([string] $Sandbox, [string] $Probe) {
-        $result = Invoke-WipHere @('sandbox', 'exec', $Sandbox, '--', 'sh', '-c', $Probe)
-        if ($result.Output -match $unsupported) {
-            throw "the probe itself is unsupported, so it would test nothing -- $($result.Output.Trim())"
+    function Add-ProbeMarker([string] $Probe) {
+        return $Probe + '; printf "\nWIP_EGRESS_PROBE_EXIT=%s\n" "$?"'
+    }
+
+    function Read-ProbeResult($Result, [string] $What) {
+        Assert-Exit $Result 0 "$What exec completed"
+        if ($Result.Output -match $unsupported) {
+            throw "$What uses an unsupported probe: $($Result.Output.Trim())"
         }
-        return $result
+        $markers = [regex]::Matches($Result.Output, '(?m)^WIP_EGRESS_PROBE_EXIT=([0-9]{1,3})\r?$')
+        if ($markers.Count -ne 1) {
+            throw "$What did not report a single probe exit status: $($Result.Output.Trim())"
+        }
+        return [pscustomobject]@{ Code = [int]$markers[0].Groups[1].Value; Output = $Result.Output }
+    }
+
+    function Invoke-Probe([string] $Sandbox, [string] $Probe) {
+        $result = Invoke-WipHere @('sandbox', 'exec', $Sandbox, '--', 'sh', '-c', (Add-ProbeMarker $Probe))
+        return Read-ProbeResult $result $Probe
     }
 
     function Assert-ProbeWorks([string] $Sandbox, [string] $Probe, [string] $What) {
@@ -153,9 +167,8 @@ function Invoke-EgressGatewayE2E([string] $Namespace) {
     # A probe straight through wslc, for when wip refuses to exec: that refusal is the point,
     # and what the container could reach meanwhile has to be read without wip's guard.
     function Assert-BlockedDirect([string] $ContainerId, [string] $Probe, [string] $What) {
-        $result = Invoke-WslcHere @('exec', $ContainerId, 'sh', '-c', $Probe)
-        if ($result.Output -match $unsupported) { throw "$What was not tested: $($result.Output.Trim())" }
-        Assert-BlockedResult $result $What
+        $result = Invoke-WslcHere @('exec', $ContainerId, 'sh', '-c', (Add-ProbeMarker $Probe))
+        Assert-BlockedResult (Read-ProbeResult $result $What) $What
     }
 
     # Polled for up to 60 seconds, because a gateway that has just restarted holds a new MAC
@@ -178,12 +191,33 @@ function Invoke-EgressGatewayE2E([string] $Namespace) {
         return $state.Output
     }
 
+    function Release-Gateway([string] $Gateway) {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $release = Invoke-WslcHere @('exec', $Gateway, 'touch', '/run/wip-egress-release') -TimeoutSeconds 10
+            if ($release.Code -eq 0) { return }
+            Start-Sleep -Seconds 1
+        } while ($timer.Elapsed.TotalSeconds -lt 40)
+        Assert-Exit $release 0 "release delayed gateway $Gateway"
+    }
+
+    function Wait-GatewayState([string] $Gateway) {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $state = Invoke-WslcHere @('exec', $Gateway, 'cat', '/run/wip-egress/state') -TimeoutSeconds 10
+            if ($state.Code -eq 0 -and $state.Output -match '(?m)^status=active\s*$') { return }
+            Start-Sleep -Seconds 1
+        } while ($timer.Elapsed.TotalSeconds -lt 40)
+        throw "delayed gateway $Gateway did not report active state: $($state.Output.Trim())"
+    }
+
     try {
         Write-Step 'egress sandboxes reach the internet only through a verified gateway'
 
         # ------------------------------------------------------------ the gateway image
-        $gatewayContext = Join-Path $PSScriptRoot '..\..\gateway'
-        if (-not (Test-Path -LiteralPath (Join-Path $gatewayContext 'Dockerfile'))) { throw "no gateway Dockerfile at $gatewayContext" }
+        $gatewaySource = Join-Path $PSScriptRoot '..\..\gateway'
+        if (-not (Test-Path -LiteralPath (Join-Path $gatewaySource 'Dockerfile'))) { throw "no gateway Dockerfile at $gatewaySource" }
+        Copy-Item -LiteralPath $gatewaySource -Destination $gatewayContext -Recurse -ErrorAction Stop
         $gatewayTag = "wip-egress-gateway:${Namespace}"
         $gatewayImage = Build-Image $gatewayTag $gatewayContext
         New-Item -ItemType Directory -Path $buildDirectory -Force | Out-Null
@@ -317,14 +351,24 @@ function Invoke-EgressGatewayE2E([string] $Namespace) {
             throw 'destroy left the gateway or an egress network behind'
         }
         $env:WIP_EGRESS_GATEWAY_IMAGE = $delayedImage
-        Assert-Exit (Invoke-WipHere @('sandbox', 'create', 'egress-agent') -TimeoutSeconds 300) 0 'create egress-agent behind the delayed gateway'
+        $createArgs = @('sandbox', 'create', 'egress-agent')
+        $creating = Start-EgressJob $script:WipPath $createArgs
+        try {
+            Release-Gateway $gateway
+            if (-not (Wait-Job $creating -Timeout 300)) { throw 'create behind the delayed gateway timed out' }
+            Assert-Exit (Receive-EgressJob $creating $script:WipPath $createArgs) 0 'create egress-agent behind the delayed gateway'
+        }
+        finally {
+            Remove-Job $creating -Force -ErrorAction SilentlyContinue
+        }
         $agent = Get-SandboxId 'egress-agent'
         Assert-Exit (Invoke-WslcHere @('stop', $gateway)) 0 'stop the delayed gateway'
         Assert-Exit (Invoke-WslcHere @('start', $gateway)) 0 'start the delayed gateway behind wip'
-        # Inside its 20-second sleep: no rules, no next hop.
+        # Hold the barrier until both assertions complete.
         Assert-BlockedDirect $agent 'nc -z -w 3 1.1.1.1 443' 'the internet before the gateway applied its rules'
         Assert-NonZero (Invoke-WipHere @('sandbox', 'exec', 'egress-agent', '--', 'true')) 'sandbox exec before the gateway applied its rules'
-        Start-Sleep -Seconds 20
+        Release-Gateway $gateway
+        Wait-GatewayState $gateway
         Assert-EventuallyReachable 'egress-agent' 'nc -z -w 5 1.1.1.1 443' 'the internet once the delayed gateway applied its rules'
         Assert-Exit (Invoke-WipHere @('sandbox', 'destroy', 'egress-agent')) 0 'destroy egress-agent behind the delayed gateway'
         [void]$sandboxes.Remove('egress-agent')
@@ -405,6 +449,6 @@ function Invoke-EgressGatewayE2E([string] $Namespace) {
             }
             catch { $script:Failed = $true; Write-Warning "egress fixture image cleanup failed (${tag}): $_" }
         }
-        Remove-Item -LiteralPath $buildDirectory -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $buildDirectory, $gatewayContext -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

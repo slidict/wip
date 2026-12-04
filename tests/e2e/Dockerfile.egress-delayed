@@ -1,7 +1,5 @@
-# A gateway that applies its rules late, for egress-gateway.ps1. The FROM line is rewritten
-# to the local tag of the image built from gateway/ -- a tag, not the image ID, because
-# BuildKit resolves a bare `FROM sha256:<id>` against a registry and fails. The only
-# difference from that image is the sleep: for 20 seconds after a start, the gateway has no
-# rules and holds no next-hop address, which is the window the test probes from the sandbox.
+# Use the local gateway tag. BuildKit treats a bare image ID as a registry reference.
 FROM egress-gateway-tag
-ENTRYPOINT ["/bin/sh", "-c", "sleep 20 && exec /usr/local/sbin/wip-egress-gateway"]
+# Wait until the test releases this start. Consume the release before exec so the next
+# start waits again, without changing the gateway's behavior after it starts.
+ENTRYPOINT ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while [ ! -f /run/wip-egress-release ]; do sleep 1 & wait $!; done; rm -f /run/wip-egress-release && exec /usr/local/sbin/wip-egress-gateway"]
