@@ -3,6 +3,15 @@ set -eu
 set -f
 export LC_ALL=C
 
+state_dir=/run/wip-egress
+clear_state() (
+    set +f
+    rm -f "$state_dir/state" "$state_dir"/state.* "$state_dir"/discovery.*
+)
+trap clear_state EXIT
+trap 'exit 0' TERM INT
+clear_state
+
 fail() {
     printf 'wip-egress-gateway: %s\n' "$1" >&2
     exit 1
@@ -107,10 +116,7 @@ rename_interface() {
     ip link set dev "$2" up
 }
 
-trap 'exit 0' TERM INT
-state_dir=/run/wip-egress
 mkdir -p "$state_dir"
-rm -f "$state_dir/state"
 
 links=$(ip -o -4 addr show)
 inbound=$(find_interface "$subnet") || fail 'expected one sandbox interface'
@@ -134,13 +140,15 @@ printf '%s\n' 'IPv6 blocked'
 printf '%s\n' "$rules" | iptables-restore
 iptables -t nat -A POSTROUTING -s "$subnet" -o wipout -j MASQUERADE
 printf '%s\n' 'rules applied'
+IFS= read -r ip_forward < /proc/sys/net/ipv4/ip_forward && [ "$ip_forward" = 1 ] ||
+    fail 'IPv4 forwarding must be enabled'
 
 reserved='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4'
 
 discover_addresses() {
     answers=
     for url in $discovery_urls; do
-        wget -q -T 10 -O - "$url" > "$response_file" &
+        timeout 15 wget -q -T 10 -O - "$url" > "$response_file" &
         wait "$!" || return 1
         found=$(awk -v reserved="$reserved" "$ipv4_awk"'
             {

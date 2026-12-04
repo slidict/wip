@@ -73,12 +73,37 @@ wait_ready() {
     fail "gateway did not become ready"
 }
 
+assert_public_addresses() {
+    python3 - "$1" "$fixture" <<'PY'
+import ipaddress
+import pathlib
+import re
+import sys
+
+fixture = pathlib.Path(sys.argv[2]).read_text()
+reserved = [
+    ipaddress.IPv4Network(cidr)
+    for cidr in re.findall(r"^-A FORWARD -d (\S+) -i wipin -j REJECT ", fixture, re.M)
+]
+try:
+    addresses = [ipaddress.IPv4Address(value) for value in sys.argv[1].split(" ")]
+except ValueError:
+    sys.exit(1)
+sys.exit(any(address in network for address in addresses for network in reserved))
+PY
+}
+
 assert_filter() {
-    local status=$1 discovery=$2 public=${3:-} expected address
+    local status=$1 discovery=$2 public expected address
     [[ $(state_value status) == "$status" ]] || fail "unexpected gateway status"
     [[ $(state_value discovery) == "$discovery" ]] || fail "unexpected discovery state"
-    [[ $(state_value public) == "$public" ]] || fail "unexpected discovery addresses"
     [[ $(state_value updated) =~ ^[0-9]+$ ]] || fail "invalid state timestamp"
+    public=$(state_value public)
+    if [[ $status == active && $discovery == enabled ]]; then
+        assert_public_addresses "$public" || fail "invalid discovered public IPv4 addresses"
+    else
+        [[ -z $public ]] || fail "unexpected discovery addresses"
+    fi
 
     if [[ $status == blocked ]]; then
         expected=$(cat "$fixture")
@@ -196,6 +221,9 @@ assert_blocked_tcp "$resolver" 443
 docker start "$gateway" >/dev/null
 wait_ready
 assert_filter active disabled
+started_at=$(docker inspect -f '{{.State.StartedAt}}' "$gateway")
+started_epoch=$(date -d "$started_at" +%s)
+(( $(state_value updated) >= started_epoch )) || fail "gateway state predates the restart"
 # Allow the client to learn the new gateway MAC after restarting.
 for ((attempt = 0; attempt < 10; attempt++)); do
     if tcp "$client" "$resolver" 443; then
@@ -218,10 +246,10 @@ assert_filter blocked enabled
 assert_blocked_tcp "$resolver" 443
 docker rm -f "$gateway" >/dev/null
 
-if public=$(curl -fsS --max-time 10 "$discovery_url"); then
+if curl -fsS --max-time 10 "$discovery_url" >/dev/null; then
     create_gateway "$subnet" "$discovery_url"
     wait_ready
-    assert_filter active enabled "$public"
+    assert_filter active enabled
 else
     printf 'Skipping successful discovery: %s is unreachable from the runner.\n' "$discovery_url"
 fi

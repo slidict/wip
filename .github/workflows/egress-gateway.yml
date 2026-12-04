@@ -77,14 +77,54 @@ jobs:
           # Keep the index limited to the two platform manifests.
           provenance: false
           sbom: false
-      - name: Report the reference to pin
+      - name: Smoke test the published amd64 image
         env:
-          DIGEST: ${{ steps.image.outputs.digest }}
-        run: printf '`ghcr.io/slidict/wip-egress-gateway@%s`\n' "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          IMAGE_REF: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
+        run: |
+          docker pull --platform linux/amd64 "$IMAGE_REF"
+          bash gateway/test/smoke.sh "$IMAGE_REF"
+      # Scan the registry manifests even after the amd64 image is pulled locally.
+      - name: Scan the published amd64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: remote
+          TRIVY_PLATFORM: linux/amd64
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: 1
+          version: v0.77.0
+      - name: Scan the published arm64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: remote
+          TRIVY_PLATFORM: linux/arm64
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: 1
+          version: v0.77.0
+      - name: Report the verified reference to pin
+        env:
+          IMAGE_REF: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
+        run: printf 'Verified reference to pin\n\n`%s`\n' "$IMAGE_REF" >> "$GITHUB_STEP_SUMMARY"
 
   scan-pinned:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -110,6 +150,11 @@ jobs:
       - name: Scan the pinned image
         if: steps.pin.outputs.ref != ''
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: remote
+          TRIVY_PLATFORM: linux/${{ matrix.arch }}
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         with:
           image-ref: ${{ steps.pin.outputs.ref }}
           severity: HIGH,CRITICAL
