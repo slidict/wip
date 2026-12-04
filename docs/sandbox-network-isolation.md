@@ -32,6 +32,10 @@ default. A sandbox may only reference an internal network — referencing one de
 read as a restriction while granting unrestricted egress. Referencing a network that is not
 declared is rejected the same way.
 
+A sandbox that needs the internet but not the LAN can instead reference an `internal: false`
+network that declares `egress:`; see [the egress gateway](sandbox-egress-gateway.md). Internal
+networks behave exactly as described here.
+
 Omitting `network:` leaves a sandbox exactly as it was before this existed: the backend
 attaches whatever it attaches by default, and wip asserts nothing about it.
 

@@ -59,6 +59,7 @@ Check status and, if necessary, destroy the dedicated sandbox before retrying no
 | exec | Requires a running container; preserve exit code | Error; never create implicitly |
 | exec --interactive | Requires a running container; attach stdin (`-i`, plus `-t` with a terminal), no deadline, preserve exit code | Error; never create implicitly |
 | attach | Requires a running container; join the main process's streams, no argv, no deadline, preserve its exit code | Error; never create implicitly |
+| create, stop, destroy, exec, attach on an [egress network](sandbox-egress-gateway.md) | Start and verify the gateway first; exec, attach and the relay verify it again and refuse a stopped or differing one; stop stops the sandbox, then the gateway; destroy removes the sandbox, the gateway and both networks | Check subnet overlap, create both networks and the gateway, verify the gateway, then create the sandbox with `NET_ADMIN` and `NET_RAW` dropped; a failure removes what was created |
 | create, exec, attach with declared `resources:` / `security:` | Verify the recorded limits; a mismatch, including a container created before the declaration, is refused with destroy-then-create advice. See [resource and privilege limits](sandbox-security.md) | Create without starting, verify every declared limit with inspect, then start; a container where WSLC did not record a value is removed without starting |
 
 `list` takes no name: it reports the declared set, which wip already knows, so callers do not
