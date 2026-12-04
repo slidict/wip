@@ -1,0 +1,163 @@
+name: Egress gateway
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['gateway/**', '.github/workflows/egress-gateway.yml']
+  push:
+    branches: [main]
+    paths: ['gateway/**', '.github/workflows/egress-gateway.yml']
+  schedule:
+    - cron: "37 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Docker loads one architecture at a time for smoke testing and scanning.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: gateway
+          platforms: linux/${{ matrix.arch }}
+          tags: wip-egress-gateway:test-${{ matrix.arch }}
+          load: true
+      - name: Smoke test
+        if: matrix.arch == 'amd64'
+        run: bash gateway/test/smoke.sh wip-egress-gateway:test-amd64
+      - name: Scan the local image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: wip-egress-gateway:test-${{ matrix.arch }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: 1
+          version: v0.77.0
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: image
+        with:
+          context: gateway
+          platforms: linux/amd64,linux/arm64
+          tags: ghcr.io/slidict/wip-egress-gateway:sha-${{ github.sha }}
+          push: true
+          # Keep the index limited to the two platform manifests.
+          provenance: false
+          sbom: false
+      - name: Smoke test the published amd64 image
+        env:
+          IMAGE_REF: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
+        run: |
+          docker pull --platform linux/amd64 "$IMAGE_REF"
+          bash gateway/test/smoke.sh "$IMAGE_REF"
+      # Scan the registry manifests even after the amd64 image is pulled locally.
+      - name: Scan the published amd64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: remote
+          TRIVY_PLATFORM: linux/amd64
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: 1
+          version: v0.77.0
+      - name: Scan the published arm64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: remote
+          TRIVY_PLATFORM: linux/arm64
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: 1
+          version: v0.77.0
+      - name: Report the verified reference to pin
+        env:
+          IMAGE_REF: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
+        run: printf 'Verified reference to pin\n\n`%s`\n' "$IMAGE_REF" >> "$GITHUB_STEP_SUMMARY"
+
+  scan-pinned:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Find the digest pinned in source
+        id: pin
+        shell: bash
+        run: |
+          status=0
+          refs=$(git grep -hIoP 'ghcr\.io/slidict/wip-egress-gateway@sha256:[[:xdigit:]]{64}(?![[:xdigit:]])' -- src/) || status=$?
+          if [[ $status == 1 ]]; then
+            echo '::notice::No egress gateway digest pinned in src/ yet.'
+          elif [[ $status != 0 ]]; then
+            exit "$status"
+          else
+            ref=$(sort -u <<< "$refs")
+            if [[ $ref == *$'\n'* ]]; then
+              echo '::error::Expected one egress gateway digest in src/.'
+              exit 1
+            fi
+            printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Scan the pinned image
+        if: steps.pin.outputs.ref != ''
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: remote
+          TRIVY_PLATFORM: linux/${{ matrix.arch }}
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: ${{ steps.pin.outputs.ref }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: 1
+          version: v0.77.0
