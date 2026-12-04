@@ -6,9 +6,10 @@ on:
       bump:
         description: Version segment to bump.
         required: true
-        default: patch
+        default: auto
         type: choice
         options:
+          - auto
           - patch
           - minor
           - major
@@ -30,6 +31,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          fetch-tags: true
           persist-credentials: false
 
       # Directory.Build.props is the single source of truth for the version: the SDK stamps
@@ -48,8 +50,39 @@ jobs:
             exit 1
           fi
 
+          level=$BUMP
+          decision=$(mktemp "$RUNNER_TEMP/wip-version-decision.XXXXXX")
+          if [ "$BUMP" = auto ]; then
+            tag=v$current
+            if ! base=$(git rev-parse --verify "refs/tags/$tag^{commit}" 2>/dev/null) ||
+              ! git merge-base --is-ancestor "$base" HEAD; then
+              printf 'No release tag %s was found in the current history. Run the workflow with a manual level.\n' "$tag" >&2
+              exit 1
+            fi
+            if resolution=$(bash scripts/resolve-version-bump.sh "$base" HEAD); then
+              level=${resolution%%$'\n'*}
+            else
+              status=$?
+              if [ "$status" -eq 2 ]; then
+                printf 'nothing to release since %s\n' "$tag" >&2
+              fi
+              exit "$status"
+            fi
+            {
+              printf 'Level: %s (auto), decided by:\n\n' "$level"
+              if [[ $resolution == *$'\n'* ]]; then
+                # Indent commit text as literal Markdown.
+                sed 's/^/    /' <<< "${resolution#*$'\n'}"
+              else
+                printf 'No Conventional Commits matched.\n'
+              fi
+            } > "$decision"
+          else
+            printf 'Level: %s (manual)\n' "$level" > "$decision"
+          fi
+
           IFS=. read -r major minor patch <<< "$current"
-          case "$BUMP" in
+          case "$level" in
             major) major=$((major + 1)); minor=0; patch=0 ;;
             minor) minor=$((minor + 1)); patch=0 ;;
             patch) patch=$((patch + 1)) ;;
@@ -58,6 +91,8 @@ jobs:
 
           echo "current=$current" >> "$GITHUB_OUTPUT"
           echo "next=$major.$minor.$patch" >> "$GITHUB_OUTPUT"
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
+          cat "$decision" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Update version
         env:
@@ -92,9 +127,16 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEXT: ${{ steps.version.outputs.next }}
+          DECISION: ${{ steps.version.outputs.decision }}
         run: |
+          set -euo pipefail
+          body=$(mktemp "$RUNNER_TEMP/wip-version-pr.XXXXXX")
+          {
+            printf '%s\n\n' "Bump wip version to v${NEXT}. Merging this builds v${NEXT} and opens a pull request updating the Scoop manifest with its verified digest. Merging *that* pull request is what actually publishes the release, submits it to WinGet, and posts the announcement to X."
+            cat "$DECISION"
+          } > "$body"
           gh pr create \
             --base "${GITHUB_REF_NAME}" \
             --head "bump-version-v${NEXT}" \
             --title "chore: bump version to v${NEXT}" \
-            --body "Bump wip version to v${NEXT}. Merging this builds v${NEXT} and opens a pull request updating the Scoop manifest with its verified digest. Merging *that* pull request is what actually publishes the release, submits it to WinGet, and posts the announcement to X."
+            --body-file "$body"
