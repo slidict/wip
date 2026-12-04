@@ -92,7 +92,7 @@ it were configurable.
 | `pids_limit`, `processes` | WSLC `create` has no `--pids-limit`. `--ulimit nproc` is not a substitute: it counts processes per user ID across every container in the VM, and it does not bind root |
 | `disk` | WSLC `create` has no `--storage-opt` |
 | `swap` | WSLC cannot limit swap; `resources.memory` limits RAM only |
-| `egress` | WSLC `network create` has no egress filtering, so a per-sandbox allowlist is not supported. Use `network:` with an internal network, which denies egress entirely, or with an [egress gateway network](sandbox-egress-gateway.md), which allows the internet and denies private destinations |
+| `egress` | Not a sandbox key: egress is declared with `egress:` on a `networks:` entry with `internal: false`. A per-sandbox allowlist is not supported, because WSLC `network create` has no egress filtering. Use `network:` with an internal network, which denies egress entirely, or with an [egress gateway network](sandbox-egress-gateway.md), which allows the internet and denies private destinations |
 | `cap_add` | It widens the sandbox's privileges instead of restricting them |
 
 These keys are rejected in `resources:`, in `security:` and directly on the sandbox. On a

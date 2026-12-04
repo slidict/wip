@@ -310,7 +310,7 @@ public sealed partial class SandboxSettings
         ["processes"] = "WSLC create has no --pids-limit, and --ulimit nproc counts processes per user ID across containers and does not bind root",
         ["disk"] = "WSLC create has no --storage-opt",
         ["swap"] = "WSLC cannot limit swap; resources.memory limits RAM only",
-        ["egress"] = "WSLC network create has no egress filtering; attach the sandbox to an internal network with network: instead",
+        ["egress"] = "egress filtering is declared on a network, not here; put egress: on a networks[] entry with internal: false and reference it with network:, or use an internal network to deny egress entirely",
         ["cap_add"] = "it widens the sandbox's privileges; only security.cap_drop is supported",
     };
 
@@ -377,6 +377,13 @@ public sealed partial class SandboxSettings
             {
                 if (Ipv4Cidr.Parse(item as string) is not { } cidr)
                     throw new ConfigException($"{path}.deny entries must be IPv4 addresses or CIDRs without host bits, as in 203.0.113.0/24");
+                // iptables-save prints no -d for a /0 match, so the rule could never be verified
+                // against the dump, and every operation would refuse.
+                if (cidr.Prefix == 0)
+                    throw new ConfigException($"{path}.deny must not contain {item}: a /0 entry would deny every destination, which no gateway can forward through; use an internal network instead");
+                foreach (var resolver in dns)
+                    if (cidr.Contains(resolver))
+                        throw new ConfigException($"{path}.dns resolver {Ipv4Cidr.FormatAddress(resolver.Network)} is covered by deny entry {item}");
                 if (deny.Contains(cidr)) throw new ConfigException($"{path}.deny repeats {item}");
                 deny.Add(cidr);
             }

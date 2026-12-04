@@ -35,8 +35,8 @@ public class EgressRulesTests
         :WIP-PUBLIC - [0:0]
         -A INPUT -i lo -j ACCEPT
         -A INPUT -i wipout -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+        -A FORWARD -j WIP-PUBLIC
         -A FORWARD -d 10.231.0.0/24 -i wipout -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-        -A FORWARD -i wipin -j WIP-PUBLIC
         -A FORWARD -d 1.1.1.1/32 -i wipin -p udp -m udp --dport 53 -j ACCEPT
         -A FORWARD -d 1.1.1.1/32 -i wipin -p tcp -m tcp --dport 53 -j ACCEPT
         -A FORWARD -d 1.0.0.1/32 -i wipin -p udp -m udp --dport 53 -j ACCEPT

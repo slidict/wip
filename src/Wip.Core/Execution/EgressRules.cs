@@ -53,8 +53,8 @@ public static class EgressRules
         Line($":{PublicChain} - [0:0]");
         Line("-A INPUT -i lo -j ACCEPT");
         Line($"-A INPUT -i {OutboundInterface} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT");
+        Line($"-A FORWARD -j {PublicChain}");
         Line($"-A FORWARD -d {subnet} -i {OutboundInterface} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT");
-        Line($"-A FORWARD -i {InboundInterface} -j {PublicChain}");
         foreach (var resolver in egress.Dns)
         {
             Line($"-A FORWARD -d {resolver} -i {InboundInterface} -p udp -m udp --dport 53 -j ACCEPT");

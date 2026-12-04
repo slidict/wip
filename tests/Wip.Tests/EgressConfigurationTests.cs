@@ -173,9 +173,27 @@ public class EgressConfigurationTests
     public void DenyMustHoldIpv4AddressesOrCidrs(string deny, string message) =>
         Assert.Contains($"networks.web.egress.{message}", Rejected(Egress(Block(deny: deny))).Message);
 
+    [Theory]
+    [InlineData("[0.0.0.0/0]")]
+    [InlineData("[203.0.113.0/24, 0.0.0.0/0]")]
+    public void ADenyEntryOfSlash0IsRejected(string deny)
+    {
+        var error = Rejected(Egress(Block(deny: deny)));
+        Assert.Contains("networks.web.egress.deny must not contain 0.0.0.0/0", error.Message);
+    }
+
     [Fact]
     public void ADenyAddressReadsAsASlash32() =>
         Assert.Equal(["198.51.100.7/32"], Load(Egress(Block(deny: "[198.51.100.7]"))).SandboxResources.Networks.Single().Egress!.Deny.Select(d => d.ToString()));
+
+    [Theory]
+    [InlineData("1.1.1.1")]
+    [InlineData("1.1.1.0/24")]
+    public void DenyCannotCoverAResolver(string entry)
+    {
+        var error = Rejected(Egress(Block(deny: $"[{entry}]")));
+        Assert.Contains($"dns resolver 1.1.1.1 is covered by deny entry {entry}", error.Message);
+    }
 
     [Theory]
     [InlineData(null, "public_address is required")]
@@ -234,6 +252,8 @@ public class EgressConfigurationTests
         var error = Rejected(Valid + $"\n    {block}egress: true");
         Assert.Contains($"{path}.egress is not supported", error.Message);
         Assert.Contains("egress filtering", error.Message);
+        // Points at where egress is declared, rather than saying it does not exist.
+        Assert.Contains("put egress: on a networks[] entry with internal: false", error.Message);
     }
 
     [Fact]

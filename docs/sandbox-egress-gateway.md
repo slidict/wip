@@ -40,15 +40,18 @@ Rejected when the configuration loads:
   is rejected; write `10.231.0.0/24`), inside
   `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`, with a prefix between /16 and /29; and
   two subnets that overlap each other or a subnet of another declared egress network.
-- `dns` that is missing, empty, or holds anything but IPv4 addresses; `deny` entries that are
+- `dns` that is missing, empty, holds anything but IPv4 addresses, or contains a resolver
+  covered by a `deny` entry; `deny` entries that are
   not IPv4 addresses or CIDRs without host bits. A CIDR with host bits set is rejected rather
   than masked, because `iptables` would mask it silently and enforce something other than
-  what was written.
+  what was written. A `/0` entry in `deny` is rejected too: it would deny every destination,
+  and `iptables-save` prints no match for it, so it could never be verified.
 - `public_address` or its `discovery` missing; a discovery URL that is not `https://` or
   contains whitespace; `interval` below 30.
 - A second sandbox on the same egress network, and `ports:` on a sandbox whose network has
   `egress` (port publishing is not available there).
-- `egress` anywhere else: directly on a sandbox, in `security:` or in `resources:`.
+- `egress` anywhere else: directly on a sandbox, in `security:` or in `resources:`. The error
+  points to `egress:` on a `networks[]` entry with `internal: false`.
 
 `Config.ToMapping` emits `egress` only when it is declared, so a configuration without it
 normalizes byte for byte as before.
@@ -76,7 +79,8 @@ to it as input:
 
 - Policies `INPUT DROP`, `FORWARD DROP`, `OUTPUT ACCEPT`. `INPUT` accepts only `lo` and
   established traffic on the uplink.
-- `FORWARD`, in order: established traffic back to the subnet; a jump to `WIP-PUBLIC`; port 53
+- `FORWARD`, in order: an unconditional jump to `WIP-PUBLIC` in both directions; established
+  traffic back to the subnet; port 53
   to each declared resolver; a reject for any other port 53; a reject for `0/8`, `10/8`,
   `100.64/10`, `127/8`, `169.254/16`, `172.16/12`, `192.0.0/24`, `192.0.2/24`, `192.168/16`,
   `198.18/15`, `198.51.100/24`, `203.0.113/24`, `224/4` and `240/4`, then the `deny` entries;
