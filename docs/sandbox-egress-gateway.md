@@ -9,7 +9,8 @@ This is not complete isolation. The internet is reachable, so data can leave thr
 public destination. See [residual risks](#residual-risks).
 
 [Internal networks](sandbox-network-isolation.md) are unchanged and remain the boundary for
-security scans, which refuse an egress network.
+security scans. `wip security scan` refuses a sandbox whose network declares `egress`, because
+a scan on it would not be isolated from the internet.
 
 ## Schema, version 1 additive extension
 
@@ -35,11 +36,14 @@ Rejected when the configuration loads:
 
 - `egress` on an `internal: true` network. A network declared `internal: false` without
   `egress` still cannot be referenced by a sandbox.
-- `subnet` or `uplink_subnet` that is not an IPv4 CIDR without host bits, inside
+- `subnet` or `uplink_subnet` that is not an IPv4 CIDR without host bits (`10.231.0.1/24`
+  is rejected; write `10.231.0.0/24`), inside
   `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`, with a prefix between /16 and /29; and
   two subnets that overlap each other or a subnet of another declared egress network.
 - `dns` that is missing, empty, or holds anything but IPv4 addresses; `deny` entries that are
-  not IPv4 addresses or CIDRs without host bits.
+  not IPv4 addresses or CIDRs without host bits. A CIDR with host bits set is rejected rather
+  than masked, because `iptables` would mask it silently and enforce something other than
+  what was written.
 - `public_address` or its `discovery` missing; a discovery URL that is not `https://` or
   contains whitespace; `interval` below 30.
 - A second sandbox on the same egress network, and `ports:` on a sandbox whose network has
@@ -61,10 +65,11 @@ For an egress network, wip owns three resources, each with an owner label:
 - the **sandbox network**, under the declared network's derived name, created with
   `inhibit_ipv4=true`, `enable_ip_masquerade=false`, the declared subnet and its first host
   address as the gateway;
-- an **uplink network** on `uplink_subnet`;
+- an **uplink network** on `uplink_subnet`, with its first host address as the network's
+  gateway. The gateway container routes through that address: renaming its interfaces drops
+  the default route, and Docker would otherwise pick it by network name;
 - the **gateway container**, from a pinned image, with `--cap-drop ALL --cap-add NET_ADMIN`,
-  the declared resolvers as `--dns`, and restart policy `no` (WSLC's default, checked by
-  inspect).
+  the declared resolvers as `--dns`, and `--restart no`.
 
 The gateway's `filter` table is rendered by wip in `iptables-save` canonical form and passed
 to it as input:
@@ -84,13 +89,15 @@ to it as input:
 The gateway applies its rules before it takes the next-hop address, and gives that interface a
 random MAC address, so nothing answers for the next hop until the rules are in place and a
 sandbox's stale ARP entry from before a restart points nowhere. It writes its state to
-`/run/wip-egress/state` (`status=active|blocked`, `public=`, `updated=`).
+`/run/wip-egress/state` (`status=active|blocked`, `public=` as space-separated sorted addresses
+in the order of the `WIP-PUBLIC` rules, `updated=` in epoch seconds).
 
 **The hairpin guard.** Without it, a sandbox could reach a LAN router's admin page through the
 host's own public address. With discovery enabled, the gateway asks each declared HTTPS
 endpoint for that address, rejects what they report, and repeats on the interval, replacing
 the rule in one transaction. While discovery is enabled and has not succeeded, all forwarding
-is denied.
+is denied. Each request runs as `timeout 15 wget -T 10`, and BusyBox `wget` verifies the
+endpoint's TLS certificate.
 
 ### Create and start
 
@@ -117,8 +124,12 @@ running gateway:
 - `iptables-save -t filter` equals the rendered table, with `WIP-PUBLIC` as the state file
   says (state, dump, state again; retried once if the two reads differ). Comments and
   counters are ignored;
+- the state file was written no earlier than the gateway's `State.StartedAt`, truncated to
+  whole seconds. The file lives in the container's writable layer, so after a restart the
+  previous run's can still be there; an older one counts as missing;
 - the `MASQUERADE` rule, the `ip6tables` `DROP` policies, the next-hop address on the
-  sandbox-side interface, and a MAC that is not Docker's;
+  sandbox-side interface, a MAC that is not Docker's, and a default route that is exactly
+  `default via <uplink gateway> dev wipout`;
 - the sandbox is attached to the sandbox network only, without `NET_ADMIN` and `NET_RAW`.
 
 ### The gateway image
@@ -150,13 +161,20 @@ testing aid, the environment variable `WIP_EGRESS_GATEWAY_IMAGE` replaces it. It
 | Wrong image, capabilities, networks or restart policy | Refused, naming what differed |
 | The filter table differs from the render | Refused, naming the first differing line |
 | No `MASQUERADE` rule, an `ip6tables` policy other than `DROP`, no next-hop address, or Docker's MAC | Refused |
-| No state file within the start wait | Refused |
+| No state file within the start wait, or only one older than the gateway's start | Refused |
+| `State.StartedAt` cannot be read from inspect | Refused |
+| The default route is not exactly via the uplink gateway on `wipout` | Refused |
+| A periodic discovery fails while the gateway runs | The gateway denies all forwarding, flows already open included, until discovery succeeds again |
 | Discovery enabled and still `status=blocked` when the start wait ends | Refused |
 | The sandbox does not show `NET_ADMIN` and `NET_RAW` dropped | Refused; a fresh sandbox is removed without starting |
 | `WIP_EGRESS_GATEWAY_IMAGE` is not digest-pinned | Configuration error |
 
 A failed fresh create removes the gateway and networks it created, and a gateway it started is
 stopped, so nothing is left running.
+
+wip never runs `network disconnect` on a gateway. The gateway renames its interfaces, so
+disconnecting a running one is unsupported; it is taken off a network only by stopping or
+removing it.
 
 ## Residual risks
 
@@ -173,6 +191,14 @@ Documented, not solved:
 - Host routes that are not interface subnets are not checked for overlap.
 - IPv6 is not available in WSLC containers, and the gateway drops it.
 - A compromised gateway image is a compromised boundary. That is why it is pinned and scanned.
+- A failed periodic discovery cuts off flows that are already open as well as new ones. This
+  is deliberate: the gateway fails closed rather than keep forwarding with a deny rule it can
+  no longer confirm.
+- After a gateway restart, a sandbox regains egress only once its ARP entry for the old MAC
+  address expires: about 14 seconds measured. The gateway sends no gratuitous ARP, because
+  that would need `NET_RAW`.
+- Disconnecting the gateway from a network while it runs is unsupported, because it renames
+  its interfaces. wip never does it; stopping or removing the gateway is the way off.
 - DNS settings are not visible on the sandbox: WSLC's inspect has no `Dns` key and the
   sandbox's `/etc/resolv.conf` names only the embedded resolver. Resolvers are enforced and
   verified at the gateway instead.
@@ -192,7 +218,8 @@ container, the uplink gateway, `169.254.169.254`, the gateway's own ports and th
 public address are blocked; that route changes fail inside the sandbox; that nothing leaves
 while the gateway is stopped (and `exec` is refused), before the delayed gateway has applied its
 rules, or across a restart; that a failing discovery URL blocks egress; and that an overlapping
-subnet is refused. Each probe is shown to work before anything is called blocked.
+subnet is refused. Each probe is shown to work before anything is called blocked, and egress
+after a restart is polled for up to 60 seconds, for the ARP expiry described above.
 
 Not covered:
 
