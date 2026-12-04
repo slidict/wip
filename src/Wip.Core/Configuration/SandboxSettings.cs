@@ -23,13 +23,42 @@ public sealed record VolumeSyncDefinition(
 /// </param>
 public sealed record VolumeDefinition(string Name, bool Persistent, string Mount, VolumeSyncDefinition? Sync = null);
 
+/// <param name="Subnet">The sandbox side; the gateway takes its first host address.</param>
+/// <param name="UplinkSubnet">The gateway's own outward network.</param>
+/// <param name="Dns">The only resolvers reachable on port 53, in declared order.</param>
+/// <param name="Deny">Extra destinations rejected after the reserved ranges, in declared order.</param>
+/// <param name="Discovery">
+/// HTTPS endpoints that report the host's public IPv4 address, so the gateway can reject it.
+/// Empty disables the hairpin guard, which has to be declared rather than left out.
+/// </param>
+/// <param name="Interval">Seconds between discoveries.</param>
+public sealed record EgressDefinition(
+    Ipv4Cidr Subnet,
+    Ipv4Cidr UplinkSubnet,
+    IReadOnlyList<Ipv4Cidr> Dns,
+    IReadOnlyList<Ipv4Cidr> Deny,
+    IReadOnlyList<string> Discovery,
+    int Interval)
+{
+    public const int DefaultInterval = 300;
+    public const int MinimumInterval = 30;
+
+    /// <summary>The next-hop address the gateway claims on the sandbox network.</summary>
+    public string GatewayAddress => Ipv4Cidr.FormatAddress(Subnet.FirstHost);
+}
+
 /// <param name="Internal">
 /// Must be declared explicitly. <c>true</c> creates the network with WSLC's
 /// <c>--internal</c>: a boundary outside the container, which nothing running inside it can
-/// lift. A sandbox may only attach to an internal network, so declaring <c>false</c> leaves
-/// the network unreferenced rather than handing a sandbox unrestricted egress by accident.
+/// lift. A sandbox may only attach to an internal network, or to one that declares
+/// <c>egress</c>, so declaring <c>false</c> alone leaves the network unreferenced rather than
+/// handing a sandbox unrestricted egress by accident.
 /// </param>
-public sealed record NetworkDefinition(string Name, bool Internal);
+/// <param name="Egress">
+/// Opt-in: internet egress through a per-sandbox gateway that rejects private, link-local and
+/// reserved destinations. Only on <c>internal: false</c>.
+/// </param>
+public sealed record NetworkDefinition(string Name, bool Internal, EgressDefinition? Egress = null);
 
 /// <param name="Cpus">The declared value, passed to <c>--cpus</c> as written.</param>
 /// <param name="NanoCpus">The same value in billionths of a CPU, as inspect records it.</param>
@@ -119,21 +148,25 @@ public sealed partial class SandboxSettings
         var networksByName = new Dictionary<string, NetworkDefinition>(StringComparer.Ordinal);
         foreach (var item in Sequence(raw, "networks"))
         {
-            RejectUnsupported(item, "networks", ["egress"], named: true);
-            var entry = Entry(item, "networks", "name", "internal");
+            var entry = Entry(item, "networks", "name", "internal", "egress");
             var name = Name(entry, "networks");
             if (entry.GetValueOrDefault("internal") is not bool isInternal)
                 throw new ConfigException($"networks.{name}.internal must explicitly be true or false");
-            var network = new NetworkDefinition(name, isInternal);
+            // An internal network has no route out, so a gateway on it could never forward.
+            if (isInternal && entry.ContainsKey("egress"))
+                throw new ConfigException($"networks.{name}.egress is not supported on an internal network: it has no route for a gateway to forward; declare internal: false with egress");
+            var network = new NetworkDefinition(name, isInternal, ReadEgress(entry, name));
             if (!networksByName.TryAdd(name, network)) throw new ConfigException($"Duplicate network name: {name}");
             networks.Add(network);
         }
+        RejectOverlappingSubnets(networks);
 
         var sandboxes = new List<SandboxDefinition>();
         var sandboxNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in Sequence(raw, "sandboxes"))
         {
             RejectUnsupported(item, "sandboxes", UnsupportedControls.Keys, named: true);
+            RejectPortsOnEgress(item, networksByName);
             var entry = Entry(item, "sandboxes", "name", "image", "volumes", "report_relay", "network", "command", "entrypoint", "resources", "security");
             var name = Name(entry, "sandboxes");
             if (!sandboxNames.Add(name)) throw new ConfigException($"Duplicate sandbox name: {name}");
@@ -163,9 +196,14 @@ public sealed partial class SandboxSettings
                 if (!networksByName.TryGetValue(network, out var networkDef))
                     throw new ConfigException($"sandboxes.{name} references an undefined network: {network}");
                 // A non-internal network would hand the sandbox unrestricted egress under a
-                // key that reads as if it restricted one.
-                if (!networkDef.Internal)
+                // key that reads as if it restricted one. An egress network is the exception:
+                // its gateway is what restricts it.
+                if (!networkDef.Internal && networkDef.Egress is null)
                     throw new ConfigException($"sandboxes.{name} references network {network}, which is not internal");
+                // One gateway per sandbox: a shared one would let sandboxes reach each other,
+                // and stopping one sandbox would cut off the other.
+                if (networkDef.Egress is not null && sandboxes.FirstOrDefault(s => s.Network == network) is { } other)
+                    throw new ConfigException($"sandboxes.{name} references egress network {network}, which sandboxes.{other.Name} already uses; an egress network serves exactly one sandbox");
             }
             sandboxes.Add(new SandboxDefinition(name, image, references.AsReadOnly(), reportRelay, network, ReadCommand(entry, name), ReadEntrypoint(entry, name),
                 ReadResources(entry, name), ReadSecurity(entry, name)));
@@ -202,7 +240,23 @@ public sealed partial class SandboxSettings
         if (Networks.Count > 0)
         {
             result["networks"] = Networks
-                .Select(n => (object?)Mapping(("name", n.Name), ("internal", n.Internal)))
+                .Select(n =>
+                {
+                    var mapping = Mapping(("name", n.Name), ("internal", n.Internal));
+                    // Emitted only when declared, so networks without it normalize exactly as before.
+                    if (n.Egress is { } egress)
+                    {
+                        mapping["egress"] = Mapping(
+                            ("subnet", egress.Subnet.ToString()),
+                            ("uplink_subnet", egress.UplinkSubnet.ToString()),
+                            ("dns", egress.Dns.Select(d => (object?)Ipv4Cidr.FormatAddress(d.Network)).ToList()),
+                            ("deny", egress.Deny.Select(d => (object?)d.ToString()).ToList()),
+                            ("public_address", Mapping(
+                                ("discovery", egress.Discovery.Cast<object?>().ToList()),
+                                ("interval", (long)egress.Interval))));
+                    }
+                    return (object?)mapping;
+                })
                 .ToList();
         }
         result["sandboxes"] = Sandboxes.Select(s =>
@@ -277,6 +331,118 @@ public sealed partial class SandboxSettings
         {
             if (entry.ContainsKey(key))
                 throw new ConfigException($"{label}.{key} is not supported: {UnsupportedControls[key]}");
+        }
+    }
+
+    private static readonly Ipv4Cidr[] PrivateRanges =
+    [
+        Ipv4Cidr.Parse("10.0.0.0/8")!.Value,
+        Ipv4Cidr.Parse("172.16.0.0/12")!.Value,
+        Ipv4Cidr.Parse("192.168.0.0/16")!.Value,
+    ];
+
+    private static EgressDefinition? ReadEgress(OrderedDictionary<string, object?> entry, string name)
+    {
+        if (!entry.ContainsKey("egress")) return null;
+        var path = $"networks.{name}.egress";
+        var block = Entry(entry["egress"], path, "subnet", "uplink_subnet", "dns", "deny", "public_address");
+        var subnet = ReadSubnet(block, "subnet", path);
+        var uplink = ReadSubnet(block, "uplink_subnet", path);
+        if (subnet.Overlaps(uplink))
+            throw new ConfigException($"{path}.subnet {subnet} overlaps {path}.uplink_subnet {uplink}");
+
+        if (!block.ContainsKey("dns")) throw new ConfigException($"{path}.dns is required: a nonempty sequence of IPv4 resolver addresses");
+        var dnsItems = RubyValue.AsSequence(block["dns"]);
+        if (dnsItems is null || dnsItems.Count == 0) throw new ConfigException($"{path}.dns must be a nonempty sequence of IPv4 resolver addresses");
+        var dns = new List<Ipv4Cidr>();
+        foreach (var item in dnsItems)
+        {
+            if (Ipv4Cidr.Parse(item as string, allowPrefix: false) is not { } address)
+                throw new ConfigException($"{path}.dns entries must be IPv4 addresses, as in 1.1.1.1");
+            if (dns.Contains(address)) throw new ConfigException($"{path}.dns repeats {item}");
+            dns.Add(address);
+        }
+
+        var deny = new List<Ipv4Cidr>();
+        if (block.ContainsKey("deny"))
+        {
+            var denyItems = RubyValue.AsSequence(block["deny"]) ?? throw new ConfigException($"{path}.deny must be a sequence of IPv4 addresses or CIDRs");
+            foreach (var item in denyItems)
+            {
+                if (Ipv4Cidr.Parse(item as string) is not { } cidr)
+                    throw new ConfigException($"{path}.deny entries must be IPv4 addresses or CIDRs without host bits, as in 203.0.113.0/24");
+                if (deny.Contains(cidr)) throw new ConfigException($"{path}.deny repeats {item}");
+                deny.Add(cidr);
+            }
+        }
+
+        var publicPath = $"{path}.public_address";
+        if (!block.ContainsKey("public_address"))
+            throw new ConfigException($"{publicPath} is required; declare discovery: [] to disable the hairpin guard explicitly");
+        var publicAddress = Entry(block["public_address"], publicPath, "discovery", "interval");
+        if (!publicAddress.ContainsKey("discovery"))
+            throw new ConfigException($"{publicPath}.discovery is required; declare discovery: [] to disable the hairpin guard explicitly");
+        var discoveryItems = RubyValue.AsSequence(publicAddress["discovery"]) ?? throw new ConfigException($"{publicPath}.discovery must be a sequence of https:// URLs");
+        var discovery = new List<string>();
+        foreach (var item in discoveryItems)
+        {
+            // Space-separated on the way to the gateway, so whitespace inside one would split it.
+            if (item is not string url || url.Any(char.IsWhiteSpace) || url.Any(char.IsControl) ||
+                !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+                !url.StartsWith("https://", StringComparison.Ordinal) || uri.Host.Length == 0)
+                throw new ConfigException($"{publicPath}.discovery entries must be absolute https:// URLs without whitespace");
+            if (discovery.Contains(url)) throw new ConfigException($"{publicPath}.discovery repeats {url}");
+            discovery.Add(url);
+        }
+        var interval = EgressDefinition.DefaultInterval;
+        if (publicAddress.ContainsKey("interval"))
+        {
+            if (publicAddress["interval"] is not long seconds || seconds < EgressDefinition.MinimumInterval || seconds > int.MaxValue)
+                throw new ConfigException($"{publicPath}.interval must be an integer number of seconds, at least {EgressDefinition.MinimumInterval}");
+            interval = (int)seconds;
+        }
+        return new(subnet, uplink, dns.AsReadOnly(), deny.AsReadOnly(), discovery.AsReadOnly(), interval);
+    }
+
+    private static Ipv4Cidr ReadSubnet(OrderedDictionary<string, object?> block, string key, string path)
+    {
+        if (!block.ContainsKey(key)) throw new ConfigException($"{path}.{key} is required");
+        // Private only: anything else would route a public range to a local bridge. The prefix
+        // bounds keep the network large enough for a gateway and a sandbox and small enough
+        // not to swallow a LAN.
+        if (Ipv4Cidr.Parse(block[key] as string) is not { } cidr || !block[key]!.ToString()!.Contains('/') ||
+            cidr.Prefix is < 16 or > 29 || !PrivateRanges.Any(range => range.Contains(cidr)))
+            throw new ConfigException($"{path}.{key} must be an IPv4 CIDR without host bits inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, with a prefix between /16 and /29");
+        return cidr;
+    }
+
+    private static void RejectOverlappingSubnets(IReadOnlyList<NetworkDefinition> networks)
+    {
+        var declared = networks
+            .Where(n => n.Egress is not null)
+            .SelectMany(n => new (string Path, Ipv4Cidr Cidr)[] { ($"networks.{n.Name}.egress.subnet", n.Egress!.Subnet), ($"networks.{n.Name}.egress.uplink_subnet", n.Egress!.UplinkSubnet) })
+            .ToArray();
+        for (var i = 0; i < declared.Length; i++)
+        {
+            for (var j = i + 1; j < declared.Length; j++)
+            {
+                if (declared[i].Cidr.Overlaps(declared[j].Cidr))
+                    throw new ConfigException($"{declared[j].Path} {declared[j].Cidr} overlaps {declared[i].Path} {declared[i].Cidr}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// A published port would be a way in that bypasses the gateway. Sandboxes publish no
+    /// ports at all, so this only names the reason for a key that is rejected anyway.
+    /// </summary>
+    private static void RejectPortsOnEgress(object? item, Dictionary<string, NetworkDefinition> networksByName)
+    {
+        if (RubyValue.AsMapping(item) is not { } entry || !entry.ContainsKey("ports")) return;
+        if (entry.GetValueOrDefault("network") is string network && networksByName.TryGetValue(network, out var definition) && definition.Egress is not null)
+        {
+            var label = entry.GetValueOrDefault("name") is string name && ResourceName().IsMatch(name) ? $"sandboxes.{name}" : "sandboxes";
+            throw new ConfigException($"{label}.ports is not supported: port publishing is not available on egress network {network}");
         }
     }
 
