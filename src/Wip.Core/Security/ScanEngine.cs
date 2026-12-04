@@ -512,11 +512,17 @@ internal sealed class ScanEngine(
     /// <summary>
     /// The declared network's name, or a refusal: there is no unrestricted scan mode.
     /// </summary>
-    private static string RequireDeclaredNetwork(SandboxDefinition definition, string sandbox) =>
-        definition.Network
-        ?? throw new ConfigException(
-            $"Sandbox {sandbox}: declares no network; a scan requires an internal network, " +
-            $"so add a networks: entry with internal: true and reference it from sandboxes.{sandbox}.network");
+    private string RequireDeclaredNetwork(SandboxDefinition definition, string sandbox)
+    {
+        var network = definition.Network
+            ?? throw new ConfigException(
+                $"Sandbox {sandbox}: declares no network; a scan requires an internal network, " +
+                $"so add a networks: entry with internal: true and reference it from sandboxes.{sandbox}.network");
+        // An egress network reaches the internet, so a scan run on one would not be isolated.
+        if (settings.Networks.SingleOrDefault(n => n.Name == network) is { Egress: not null })
+            throw new ConfigException($"Sandbox {sandbox}: network {network} declares egress; a scan requires an internal network");
+        return network;
+    }
 
     /// <summary>
     /// The report as the tool left it, or null when there is none. Read as bytes through the

@@ -136,7 +136,43 @@ public sealed class SandboxLifecycle(
 
     public int Create(string name)
     {
-        var definition = Definition(name);
+        if (Egress(Definition(name)) is null) return CreateSandbox(name);
+        // An egress sandbox's gateway is started before the sandbox. If the sandbox then fails,
+        // the gateway is stopped too, so a failed create leaves nothing running.
+        int code;
+        try
+        {
+            code = CreateSandbox(name);
+        }
+        // A configuration error is raised before anything starts, so there is nothing to stop.
+        catch (WipException exception) when (exception is not ConfigException)
+        {
+            if (StopGatewayAfterFailure(name) is { } note) throw new WipException(exception.Message + "; " + note, exception);
+            throw;
+        }
+        if (code != 0 && StopGatewayAfterFailure(name) is { } failed)
+            throw Failure(name, $"create exited {code}; {failed}");
+        return code;
+    }
+
+    /// <summary>Null when the gateway is stopped or absent; otherwise why it could not be stopped.</summary>
+    private string? StopGatewayAfterFailure(string name)
+    {
+        var networkName = Definition(name).Network!;
+        try
+        {
+            var code = networks?.Stop(networkName) ?? 0;
+            return code == 0 ? null : $"stopping the egress gateway exited {code}; inspect status before recovery";
+        }
+        catch (WipException exception)
+        {
+            return $"the egress gateway could not be stopped ({exception.Message}); inspect status before recovery";
+        }
+    }
+
+    private int CreateSandbox(string name)
+    {
+        var definition = Effective(Definition(name));
         if (definition.Image.StartsWith('-')) throw new ConfigException("Sandbox image must not start with '-'");
         // --entrypoint also clears the image's CMD, so the executable would run with no operand
         // and exit at once. Refused here rather than at load, so other commands, destroy
@@ -188,6 +224,13 @@ public sealed class SandboxLifecycle(
                 runArgs.Add("--network");
                 runArgs.Add(isolatedNetwork);
             }
+            // Only the declared resolvers answer through the gateway, and no search domain
+            // turns a short name into a query for a LAN suffix.
+            if (Egress(definition) is { } egress)
+            {
+                foreach (var resolver in egress.Dns) runArgs.AddRange(["--dns", Ipv4Cidr.FormatAddress(resolver.Network)]);
+                runArgs.AddRange(["--dns-search", "."]);
+            }
             runArgs.AddRange(LimitOptions(definition));
             if (volumeDefs.Count != 0)
             {
@@ -237,7 +280,19 @@ public sealed class SandboxLifecycle(
         return 0;
     }
 
+    /// <summary>Stops the sandbox, then its egress gateway when it has one.</summary>
     public int Stop(string name)
+    {
+        var code = StopSandbox(name);
+        if (code != 0) return code;
+        var definition = Definition(name);
+        if (Egress(definition) is null) return 0;
+        if (networks is null)
+            throw new ConfigException($"Sandbox {name}: network lifecycle is not configured; its egress gateway cannot be stopped");
+        return networks.Stop(definition.Network!);
+    }
+
+    private int StopSandbox(string name)
     {
         var existing = Status(name);
         if (existing.Id is null || existing.State is "created" or "exited") return 0;
@@ -322,6 +377,25 @@ public sealed class SandboxLifecycle(
             }
         }
         return result.ToArray();
+    }
+
+    private EgressDefinition? Egress(SandboxDefinition definition) =>
+        definition.Network is { } network ? settings.Networks.SingleOrDefault(n => n.Name == network)?.Egress : null;
+
+    /// <summary>
+    /// The definition as it is enforced. A sandbox on an egress network never holds
+    /// <c>NET_ADMIN</c> or <c>NET_RAW</c>: with them it could rewrite its own routes or forge
+    /// packets past the gateway. They are added to <c>cap_drop</c> unless it already drops them
+    /// or <c>ALL</c>, so the create passes them and inspect is checked against them like any
+    /// declared limit.
+    /// </summary>
+    private SandboxDefinition Effective(SandboxDefinition definition)
+    {
+        if (Egress(definition) is null) return definition;
+        var declared = definition.Security?.CapDrop ?? [];
+        if (declared.Contains("ALL")) return definition;
+        var capDrop = declared.Concat(new[] { "NET_ADMIN", "NET_RAW" }.Where(c => !declared.Contains(c))).ToArray();
+        return definition with { Security = new SandboxSecurity(definition.Security?.User, capDrop) };
     }
 
     /// <summary>
@@ -532,7 +606,7 @@ public sealed class SandboxLifecycle(
     {
         var existing = Status(name);
         if (existing.Id is null || existing.State != "running") throw Failure(name, "sandbox is not running; run sandbox create first");
-        var definition = Definition(name);
+        var definition = Effective(Definition(name));
         VerifyExistingCommand(name, definition, existing);
         VerifyLimits(name, definition, existing);
         if (definition.Network is { } networkName)
