@@ -508,6 +508,25 @@ public class EgressGatewayTests
     }
 
     [Fact]
+    public void AFailedGatewayCreateNeverRemovesAnUnownedContainer()
+    {
+        var fake = new Fake(Settings());
+        SandboxCommandResult Run(IReadOnlyList<string> args, TimeSpan timeout, SandboxConsoleMode console)
+        {
+            var result = fake.Run(args, timeout, console);
+            if (args is not ["create", ..]) return result;
+            fake.Containers["gateway-id"].Owner = "v1:other:gateway:web";
+            return new(74, "");
+        }
+
+        var gateway = new EgressGateway(Run, Namespace, "web", fake.Egress, new(ImageOverride: PinnedOverride));
+        var error = Assert.Throws<WipException>(() => gateway.Ensure(SandboxNet, UplinkNet));
+        Assert.Contains("the gateway container is not owned by wip", error.Message);
+        Assert.True(fake.Containers.ContainsKey("gateway-id"));
+        Assert.DoesNotContain(fake.Mutations, call => call is ["remove", "-f", "gateway-id"]);
+    }
+
+    [Fact]
     public void ChangedGatewaySettingsAreReportedBeforeAnExistingGatewayStarts()
     {
         var (fake, _) = Created();
