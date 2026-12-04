@@ -35,8 +35,9 @@ public sealed record EgressOptions(
 /// </summary>
 public sealed partial class EgressGateway
 {
-    // pinned after the image is published (#381)
-    internal const string ImageReference = "ghcr.io/slidict/wip-egress-gateway@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    // The verified reference printed by the egress gateway workflow's publish job. To update
+    // it, pin a new verified reference from that job.
+    internal const string ImageReference = "ghcr.io/slidict/wip-egress-gateway@sha256:77ac86abfcfcbcc4a838cb73182708aed727a3189f1795a78cd51d4138bd7775";
 
     public const string StatePath = "/run/wip-egress/state";
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
