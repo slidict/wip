@@ -184,11 +184,14 @@ function Invoke-EgressGatewayE2E([string] $Namespace) {
         # ------------------------------------------------------------ the gateway image
         $gatewayContext = Join-Path $PSScriptRoot '..\..\gateway'
         if (-not (Test-Path -LiteralPath (Join-Path $gatewayContext 'Dockerfile'))) { throw "no gateway Dockerfile at $gatewayContext" }
-        $gatewayImage = Build-Image "wip-egress-gateway:${Namespace}" $gatewayContext
+        $gatewayTag = "wip-egress-gateway:${Namespace}"
+        $gatewayImage = Build-Image $gatewayTag $gatewayContext
         New-Item -ItemType Directory -Path $buildDirectory -Force | Out-Null
         $delayed = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Dockerfile.egress-delayed'))
-        if ($delayed -notmatch '(?m)^FROM egress-gateway-image-id\s*$') { throw 'Dockerfile.egress-delayed has no FROM placeholder' }
-        [IO.File]::WriteAllText((Join-Path $buildDirectory 'Dockerfile'), ($delayed -replace '(?m)^FROM egress-gateway-image-id', "FROM $gatewayImage"))
+        if ($delayed -notmatch '(?m)^FROM egress-gateway-tag\s*$') { throw 'Dockerfile.egress-delayed has no FROM placeholder' }
+        # The local tag, not the image ID: BuildKit resolves a bare `FROM sha256:<id>` against a
+        # registry and fails (measured: "pull access denied"). wip itself is still given IDs.
+        [IO.File]::WriteAllText((Join-Path $buildDirectory 'Dockerfile'), ($delayed -replace '(?m)^FROM egress-gateway-tag', "FROM $gatewayTag"))
         $delayedImage = Build-Image "wip-egress-gateway-delayed:${Namespace}" $buildDirectory
         $env:WIP_EGRESS_GATEWAY_IMAGE = $gatewayImage
 
@@ -390,7 +393,7 @@ function Invoke-EgressGatewayE2E([string] $Namespace) {
             }
             catch { $script:Failed = $true; Write-Warning "egress fixture was left behind ($($resource.Name)): $_" }
         }
-        # Newest first: the delayed image is built on the gateway image.
+        # Newest first, so the base tag goes only after the delayed image built FROM it.
         $builtImages.Reverse()
         foreach ($tag in $builtImages) {
             try {
