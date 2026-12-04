@@ -187,9 +187,7 @@ public sealed class SandboxLifecycle(
                 }
                 if (createdHere && current.Id == id && current.State is "created" or "exited")
                 {
-                    var volumeNames = current.State == "created" || changes.StartedId is null
-                        ? VolumesToReconcileOnDestroy(Definition(name), current)
-                        : [];
+                    var volumeNames = VolumesToReconcileOnDestroy(Definition(name), current);
                     foreach (var volumeName in volumeNames)
                     {
                         var code = volumes?.Reconcile(volumeName) ?? 0;

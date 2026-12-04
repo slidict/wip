@@ -763,16 +763,12 @@ public class EgressGatewayTests
 
     private sealed class ReconcileVolume : IVolumeLifecycle
     {
-        public int Result { get; set; }
-        public Action<string>? OnReconcile { get; init; }
-        public VolumeStatus Status(string name) => new(name, "wip-v-test", true, [], false);
+        public Func<string, int>? OnReconcile { get; set; }
+        public bool Persistent { get; init; } = true;
+        public int Reconcile(string name) => OnReconcile?.Invoke(name) ?? 0;
+        public VolumeStatus Status(string name) => new(name, "wip-v-test", Persistent, [], false);
         public int Create(string name) => 0;
         public int Destroy(string name) => 0;
-        public int Reconcile(string name)
-        {
-            OnReconcile?.Invoke(name);
-            return Result;
-        }
     }
 
     [Fact]
@@ -783,7 +779,11 @@ public class EgressGatewayTests
         var observations = new List<(string Name, bool SandboxExists)>();
         var volumes = new ReconcileVolume
         {
-            OnReconcile = name => observations.Add((name, fake.Containers.ContainsKey("sandbox-id")))
+            OnReconcile = name =>
+            {
+                observations.Add((name, fake.Containers.ContainsKey("sandbox-id")));
+                return 0;
+            }
         };
 
         var error = Assert.Throws<WipException>(() => Lifecycle(fake, settings, volumes: volumes).Sandboxes.Create("agent"));
@@ -794,32 +794,52 @@ public class EgressGatewayTests
         AssertNothingLeft(fake);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void VolumeReconcileFailureRollsBackOnlyThisCallsResources(bool repeat)
+    [Fact]
+    public void VolumeReconcileFailurePreservesAnAlreadyRunningSandboxAndGateway()
     {
         var settings = Settings(security: "\n    volumes: [cache]\nvolumes:\n  - name: cache\n    mount: /cache\n    persistent: true");
         var fake = new Fake(settings);
         var volumes = new ReconcileVolume();
         var sandboxes = Lifecycle(fake, settings, volumes: volumes).Sandboxes;
-        if (repeat) Assert.Equal(0, sandboxes.Create("agent"));
+        Assert.Equal(0, sandboxes.Create("agent"));
         fake.Calls.Clear();
-        volumes.Result = 15;
+        volumes.OnReconcile = _ => 15;
         Assert.Equal(15, sandboxes.Create("agent"));
-        if (repeat)
+        Assert.Empty(fake.Mutations);
+        Assert.Equal("running", fake.Containers["gateway-id"].State);
+        Assert.Equal("running", fake.Containers["sandbox-id"].State);
+    }
+
+    [Fact]
+    public void RollingBackAStartedSandboxReconcilesAndRemovesItsEphemeralVolume()
+    {
+        var settings = Settings(security: "\n    volumes: [cache]\nvolumes:\n  - name: cache\n    mount: /cache\n    persistent: false");
+        var fake = new Fake(settings);
+        var observations = new List<(string Name, string State)>();
+        var used = false;
+        var volumeExists = true;
+        var volumes = new ReconcileVolume
         {
-            Assert.Empty(fake.Mutations);
-            Assert.Equal("running", fake.Containers["gateway-id"].State);
-            Assert.Equal("running", fake.Containers["sandbox-id"].State);
-        }
-        else
-        {
-            AssertNothingLeft(fake);
-            var sandboxStop = fake.Calls.FindIndex(call => call is ["stop", "sandbox-id"]);
-            var gatewayEnd = fake.Calls.FindIndex(call => call is ["stop", "gateway-id"] or ["remove", "-f", "gateway-id"]);
-            Assert.True(sandboxStop >= 0 && sandboxStop < gatewayEnd);
-        }
+            Persistent = false,
+            OnReconcile = name =>
+            {
+                var sandbox = fake.Containers.GetValueOrDefault("sandbox-id");
+                observations.Add((name, sandbox?.State ?? "absent"));
+                if (sandbox?.State == "running") return 15;
+                if (sandbox is not null && sandbox.Mounts.Any(mount => mount.Name == "wip-v-test")) used = true;
+                if (sandbox is null && used) volumeExists = false;
+                return 0;
+            }
+        };
+
+        Assert.Equal(15, Lifecycle(fake, settings, volumes: volumes).Sandboxes.Create("agent"));
+
+        Assert.Equal([("cache", "running"), ("cache", "exited"), ("cache", "absent")], observations);
+        Assert.False(volumeExists);
+        AssertNothingLeft(fake);
+        var sandboxStop = fake.Calls.FindIndex(call => call is ["stop", "sandbox-id"]);
+        var gatewayEnd = fake.Calls.FindIndex(call => call is ["stop", "gateway-id"] or ["remove", "-f", "gateway-id"]);
+        Assert.True(sandboxStop >= 0 && sandboxStop < gatewayEnd);
     }
 
     [Fact]
