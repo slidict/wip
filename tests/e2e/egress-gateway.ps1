@@ -158,15 +158,18 @@ function Invoke-EgressGatewayE2E([string] $Namespace) {
         Assert-BlockedResult $result $What
     }
 
-    # Retried, because a gateway that has just restarted holds a new MAC address and the
-    # sandbox's ARP entry for the next hop has to go stale before it is resolved again.
+    # Polled for up to 60 seconds, because a gateway that has just restarted holds a new MAC
+    # address and the sandbox regains egress only once its ARP entry for the old one expires
+    # (measured at about 14 seconds; the gateway sends no gratuitous ARP, which would need
+    # NET_RAW).
     function Assert-EventuallyReachable([string] $Sandbox, [string] $Probe, [string] $What) {
-        for ($attempt = 1; $attempt -le 10; $attempt++) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(60)
+        do {
             $result = Invoke-Probe $Sandbox $Probe
             if ($result.Code -eq 0) { return }
             Start-Sleep -Seconds 3
-        }
-        throw "$What is not reachable after 10 attempts: $($result.Output.Trim())"
+        } while ([DateTime]::UtcNow -lt $deadline)
+        throw "$What is not reachable within 60 seconds: $($result.Output.Trim())"
     }
 
     function Read-GatewayState([string] $Gateway) {
@@ -231,11 +234,12 @@ function Invoke-EgressGatewayE2E([string] $Namespace) {
         Assert-Blocked 'egress-agent' 'nc -z -w 3 8.8.8.8 53' 'TCP port 53 on a resolver that was not declared'
         Assert-Blocked 'egress-agent' 'nc -z -w 3 169.254.169.254 80' 'the cloud metadata endpoint'
 
-        # The uplink gateway, as the gateway itself routes to it: the host side of WSLC's bridge.
+        # The uplink gateway, which wip declares as the first host of uplink_subnet and the
+        # gateway routes through: the host side of WSLC's bridge.
         $route = Invoke-WslcHere @('exec', $gateway, 'ip', '-4', 'route', 'show', 'default')
         Assert-Exit $route 0 "read $gateway's default route"
+        Assert-Match $route '(?m)^default via 10\.231\.1\.1 dev wipout\s*$' 'the gateway routes through the declared uplink gateway'
         $uplinkGateway = [regex]::Match($route.Output, 'default via (\d+\.\d+\.\d+\.\d+)')
-        if (-not $uplinkGateway.Success) { throw "cannot read the uplink gateway from: $($route.Output.Trim())" }
         foreach ($port in 22, 53, 80, 443) {
             Assert-Blocked 'egress-agent' "nc -z -w 3 $($uplinkGateway.Groups[1].Value) $port" "the uplink gateway on port $port"
         }
@@ -317,7 +321,7 @@ function Invoke-EgressGatewayE2E([string] $Namespace) {
         # Inside its 20-second sleep: no rules, no next hop.
         Assert-BlockedDirect $agent 'nc -z -w 3 1.1.1.1 443' 'the internet before the gateway applied its rules'
         Assert-NonZero (Invoke-WipHere @('sandbox', 'exec', 'egress-agent', '--', 'true')) 'sandbox exec before the gateway applied its rules'
-        Start-Sleep -Seconds 25
+        Start-Sleep -Seconds 20
         Assert-EventuallyReachable 'egress-agent' 'nc -z -w 5 1.1.1.1 443' 'the internet once the delayed gateway applied its rules'
         Assert-Exit (Invoke-WipHere @('sandbox', 'destroy', 'egress-agent')) 0 'destroy egress-agent behind the delayed gateway'
         [void]$sandboxes.Remove('egress-agent')
