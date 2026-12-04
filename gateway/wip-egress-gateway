@@ -1,0 +1,234 @@
+#!/bin/sh
+set -eu
+set -f
+export LC_ALL=C
+
+state_dir=/run/wip-egress
+clear_state() (
+    set +f
+    rm -f "$state_dir/state" "$state_dir"/state.* "$state_dir"/discovery.*
+)
+trap clear_state EXIT
+trap 'exit 0' TERM INT
+clear_state
+
+fail() {
+    printf 'wip-egress-gateway: %s\n' "$1" >&2
+    exit 1
+}
+
+ipv4_awk='
+function ipv4(text, octets, i, number) {
+    if (split(text, octets, /[.]/) != 4) return -1
+    number = 0
+    for (i = 1; i <= 4; i++) {
+        if (octets[i] !~ /^(0|[1-9][0-9]*)$/ || octets[i] > 255) return -1
+        number = number * 256 + octets[i]
+    }
+    return number
+}
+function cidr(text, parts) {
+    return split(text, parts, "/") == 2 && ipv4(parts[1]) >= 0 &&
+        parts[2] ~ /^(0|[1-9][0-9]?)$/ && parts[2] <= 32
+}
+function contains(subnet, address, parts, size) {
+    split(subnet, parts, "/")
+    size = 2 ^ (32 - parts[2])
+    return address >= 0 && int(address / size) == int(ipv4(parts[1]) / size)
+}'
+
+subnet=${WIP_EGRESS_SUBNET:-}
+uplink_subnet=${WIP_EGRESS_UPLINK_SUBNET:-}
+uplink_gateway=${WIP_EGRESS_UPLINK_GATEWAY:-}
+address=${WIP_EGRESS_ADDRESS:-}
+discovery_urls=${WIP_EGRESS_DISCOVERY:-}
+interval=${WIP_EGRESS_INTERVAL:-}
+
+validate_cidr() {
+    printf '%s\n' "$1" | awk "$ipv4_awk"'
+        { if (NR != 1 || !cidr($0)) invalid = 1 }
+        END { exit (invalid || NR != 1) }'
+}
+
+validate_address() {
+    printf '%s\n' "$1" | awk -v subnet="$2" "$ipv4_awk"'
+        { if (NR != 1 || !contains(subnet, ipv4($0))) invalid = 1 }
+        END { exit (invalid || NR != 1) }'
+}
+
+validate_cidr "$subnet" || fail 'invalid WIP_EGRESS_SUBNET'
+validate_cidr "$uplink_subnet" || fail 'invalid WIP_EGRESS_UPLINK_SUBNET'
+validate_address "$address" "$subnet" ||
+    fail 'WIP_EGRESS_ADDRESS must be an IPv4 address in WIP_EGRESS_SUBNET'
+validate_address "$uplink_gateway" "$uplink_subnet" ||
+    fail 'WIP_EGRESS_UPLINK_GATEWAY must be an IPv4 address in WIP_EGRESS_UPLINK_SUBNET'
+
+rules=$(printf '%s' "${WIP_EGRESS_RULES:-}" | base64 -d 2>/dev/null) ||
+    fail 'WIP_EGRESS_RULES is not valid base64'
+printf '%s\n' "$rules" | awk '
+    /^#|^$/ { next }
+    !table && $0 == "*filter" { table = 1; next }
+    !table || commit || /^\*/ { invalid = 1; next }
+    /^:WIP-PUBLIC / { chain = 1 }
+    $0 == "COMMIT" { commit = 1 }
+    END { exit (invalid || !table || !chain || !commit) }' ||
+    fail 'WIP_EGRESS_RULES must define WIP-PUBLIC in a committed filter table'
+
+discovery=disabled
+if [ -n "$discovery_urls" ]; then
+    printf '%s\n' "$discovery_urls" | awk '
+        NR != 1 { invalid = 1 }
+        {
+            count = split($0, urls, / +/)
+            for (i = 1; i <= count; i++) {
+                if (urls[i] == "") continue
+                found = 1
+                if (urls[i] !~ /^https:\/\/.+/ || urls[i] ~ /[[:space:]"\047]/) invalid = 1
+            }
+        }
+        END { exit (invalid || !found) }' ||
+        fail 'WIP_EGRESS_DISCOVERY must contain space-separated HTTPS URLs without quotes'
+    case $interval in
+        ''|*[!0-9]*) fail 'WIP_EGRESS_INTERVAL must be an integer of at least 30 seconds' ;;
+    esac
+    [ "$interval" -ge 30 ] 2>/dev/null ||
+        fail 'WIP_EGRESS_INTERVAL must be an integer of at least 30 seconds'
+    discovery=enabled
+fi
+printf '%s\n' 'inputs validated'
+
+find_interface() {
+    printf '%s\n' "$links" | awk -v subnet="$1" "$ipv4_awk"'
+        $3 == "inet" {
+            split($4, parts, "/")
+            if (contains(subnet, ipv4(parts[1]))) seen[$2] = 1
+        }
+        END {
+            for (name in seen) { found = name; count++ }
+            if (count != 1) exit 1
+            print found
+        }'
+}
+
+rename_interface() {
+    ip link set dev "$1" down
+    ip link set dev "$1" name "$2"
+    ip link set dev "$2" up
+}
+
+mkdir -p "$state_dir"
+
+links=$(ip -o -4 addr show)
+inbound=$(find_interface "$subnet") || fail 'expected one sandbox interface'
+outbound=$(find_interface "$uplink_subnet") || fail 'expected one uplink interface'
+[ "$inbound" != "$outbound" ] || fail 'sandbox and uplink interfaces must differ'
+rename_interface "$inbound" wipin
+rename_interface "$outbound" wipout
+printf '%s\n' 'interfaces renamed'
+
+ip route replace default via "$uplink_gateway" dev wipout
+default_route=$(ip -4 route show default)
+default_route=$(printf '%s\n' "$default_route" | sed 's/[[:blank:]]*$//')
+[ "$default_route" = "default via $uplink_gateway dev wipout" ] ||
+    fail 'expected exactly one default route through wipout'
+printf '%s\n' 'default route set'
+
+for chain in INPUT FORWARD OUTPUT; do
+    ip6tables -P "$chain" DROP
+done
+printf '%s\n' 'IPv6 blocked'
+printf '%s\n' "$rules" | iptables-restore
+iptables -t nat -A POSTROUTING -s "$subnet" -o wipout -j MASQUERADE
+printf '%s\n' 'rules applied'
+ip_forward=$(cat /proc/sys/net/ipv4/ip_forward) && [ "$ip_forward" = 1 ] ||
+    fail 'IPv4 forwarding must be enabled'
+
+reserved='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4'
+
+discover_addresses() {
+    answers=
+    for url in $discovery_urls; do
+        timeout 15 wget -q -T 10 -O - "$url" > "$response_file" &
+        wait "$!" || return 1
+        found=$(awk -v reserved="$reserved" "$ipv4_awk"'
+            {
+                sub(/^[[:space:]]+/, "")
+                sub(/[[:space:]]+$/, "")
+                if ($0 != "") { answer = $0; count++ }
+            }
+            END {
+                address = ipv4(answer)
+                if (count != 1 || address < 0) exit 1
+                count = split(reserved, ranges, " ")
+                for (i = 1; i <= count; i++) {
+                    if (contains(ranges[i], address)) exit 1
+                }
+                print answer
+            }' "$response_file") || return 1
+        answers="$answers $found"
+    done
+}
+
+refresh_discovery() {
+    response_file=$(mktemp "$state_dir/discovery.XXXXXX")
+    if discover_addresses; then
+        sorted=$(printf '%s\n' $answers | sort -u)
+        public=$(printf '%s\n' "$sorted" | paste -s -d ' ' -)
+        status=active
+    else
+        public=
+        status=blocked
+    fi
+    rm -f "$response_file"
+
+    {
+        printf '%s\n' '*filter' '-F WIP-PUBLIC'
+        if [ "$status" = active ]; then
+            for discovered in $public; do
+                printf '%s\n' "-A WIP-PUBLIC -d $discovered/32 -j REJECT --reject-with icmp-admin-prohibited"
+            done
+        else
+            printf '%s\n' '-A WIP-PUBLIC -j REJECT --reject-with icmp-admin-prohibited'
+        fi
+        printf '%s\n' 'COMMIT'
+    } | iptables-restore --noflush
+    printf 'discovery %s\n' "$status"
+}
+
+status=active
+public=
+if [ "$discovery" = enabled ]; then
+    refresh_discovery
+else
+    printf '%s\n' 'discovery disabled'
+fi
+
+octets=$(od -An -N5 -tx1 /dev/urandom)
+set -- $octets
+[ "$#" -eq 5 ] || fail 'could not generate a MAC address'
+ip link set dev wipin address "02:$1:$2:$3:$4:$5"
+ip addr add "$address/${subnet#*/}" dev wipin
+printf '%s\n' 'address exposed'
+
+write_state() {
+    updated=$(date +%s)
+    temporary=$(mktemp "$state_dir/state.XXXXXX")
+    printf 'status=%s\ndiscovery=%s\npublic=%s\nupdated=%s\n' \
+        "$status" "$discovery" "$public" "$updated" > "$temporary"
+    mv -f "$temporary" "$state_dir/state"
+    printf '%s\n' 'state written'
+}
+
+write_state
+printf '%s\n' 'waiting'
+while :; do
+    if [ "$discovery" = enabled ]; then
+        sleep "$interval" &
+        wait "$!"
+        refresh_discovery
+        write_state
+    else
+        sleep 86400 &
+        wait "$!"
+    fi
+done
