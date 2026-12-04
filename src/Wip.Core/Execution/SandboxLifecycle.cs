@@ -187,12 +187,28 @@ public sealed class SandboxLifecycle(
                 }
                 if (createdHere && current.Id == id && current.State is "created" or "exited")
                 {
+                    var volumeNames = current.State == "created" || changes.StartedId is null
+                        ? VolumesToReconcileOnDestroy(Definition(name), current)
+                        : [];
+                    foreach (var volumeName in volumeNames)
+                    {
+                        var code = volumes?.Reconcile(volumeName) ?? 0;
+                        if (code != 0)
+                            throw Failure(name, $"reconciling volume {volumeName} before rollback removal exited {code}; the sandbox was kept");
+                    }
                     var removed = backend(["remove", "-f", id], MutationTimeout, SandboxConsoleMode.Stream);
                     if (removed.Code != 0)
                         throw Failure(name, $"removing the sandbox during rollback exited {removed.Code}");
                     current = Status(name);
                     if (current.Id == id)
                         throw Failure(name, "the sandbox still exists after rollback removal");
+                    absent = current.Id is null;
+                    foreach (var volumeName in volumeNames)
+                    {
+                        var code = volumes?.Reconcile(volumeName) ?? 0;
+                        if (code != 0)
+                            notes.Add($"reconciling volume {volumeName} after rollback removal exited {code}");
+                    }
                 }
             }
             absent = current.Id is null;

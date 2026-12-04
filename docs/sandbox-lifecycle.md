@@ -67,10 +67,11 @@ Check status and, if necessary, destroy the dedicated sandbox before retrying no
 | report relay on an egress network | Verify the running sandbox and gateway before reading the report. A stopped or unverified gateway causes an error | Error |
 | create, exec, attach with declared `resources:` / `security:` | Verify the recorded limits; a mismatch, including a container created before the declaration, is refused with destroy-then-create advice. See [resource and privilege limits](sandbox-security.md) | Create without starting, verify every declared limit with inspect, then start; a container where WSLC did not record a value is removed without starting |
 
-A failed egress sandbox create stops a sandbox started by that call before stopping its gateway.
-It removes fresh egress resources once it confirms the sandbox is absent. An egress verification
-failure stops the gateway even if it was already running. If ownership or cleanup cannot be
-confirmed, wip reports what remains unconfirmed.
+When an egress sandbox create fails, wip first attempts to stop a sandbox started by that call.
+If it cannot confirm the sandbox has stopped, it reports that and still proceeds with gateway
+rollback. It removes fresh egress resources once it confirms the sandbox is absent. An egress
+verification failure stops the gateway even if it was already running. If ownership or cleanup
+cannot be confirmed, wip reports what remains unconfirmed.
 
 `list` takes no name: it reports the declared set, which wip already knows, so callers do not
 have to enumerate names and loop over `status`. One sandbox whose status cannot be read does

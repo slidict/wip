@@ -262,14 +262,14 @@ public sealed class NetworkLifecycle(SandboxSettings settings, SandboxBackend ba
 
     private void Mutate(string name, List<NetworkCreation> created, NetworkCreation pending, IReadOnlyList<string> options)
     {
+        // The backend can create the network even if the command times out.
+        created.Add(pending);
         var result = backend(
             ["network", "create", .. options, "--label", $"{OwnerLabel}={pending.Owner}",
              "--label", $"{CreateAttemptLabel}={pending.Attempt}", pending.Name],
             MutationTimeout, SandboxConsoleMode.Stream);
         if (result.Code != 0) throw Failure(name, $"network create exited {result.Code}; creation of {pending.Name} is unconfirmed and no container was started");
 
-        // Record the successful command before any probe, so rollback can retry confirmation.
-        created.Add(pending);
         if (Exists(name, pending.Name)) pending.Id = ConfirmCreation(name, pending);
         if (pending.Id is null)
             throw Failure(name, $"creation of network {pending.Name} is unconfirmed; no container was started");

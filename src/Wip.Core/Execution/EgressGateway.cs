@@ -83,7 +83,9 @@ public sealed partial class EgressGateway
 
     private string Image => ResolveImage(options.ImageOverride);
 
-    private sealed record Found(string Id, string State, JsonElement Record);
+    internal const string CreateAttemptLabel = "io.slidict.wip.gateway-create";
+
+    private sealed record Found(string Id, string State, JsonElement Record, string? CreateAttempt);
 
     /// <summary>The gateway container, or null when there is none. Throws on one wip does not own.</summary>
     private Found? Find(Func<TimeSpan>? probeBudget = null)
@@ -106,13 +108,13 @@ public sealed partial class EgressGateway
         if (labels.ValueKind != JsonValueKind.Object || Text(labels, NetworkLifecycle.OwnerLabel) != Identity)
             throw Failure("the gateway container is not owned by wip; refusing to adopt, start or delete it");
         var state = State(record);
-        return state == "deleted" ? null : new(id, state, record);
+        return state == "deleted" ? null : new(id, state, record, Text(labels, CreateAttemptLabel));
     }
 
     public sealed class GatewayChanges
     {
         internal string? Id { get; set; }
-        internal bool CreateIssued { get; set; }
+        internal string? CreateAttempt { get; set; }
         public bool Created { get; internal set; }
         public bool Started { get; internal set; }
         public bool VerificationFailed { get; internal set; }
@@ -133,18 +135,22 @@ public sealed partial class EgressGateway
             if (found is null)
             {
                 var image = Image;
+                var attempt = Guid.NewGuid().ToString("N");
                 var arguments = new List<string>
                 {
                     "create", "--name", BackendName, "--label", $"{NetworkLifecycle.OwnerLabel}={Identity}",
+                    "--label", $"{CreateAttemptLabel}={attempt}",
                     "--network", uplinkNetwork, "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--restart", "no",
                 };
                 foreach (var resolver in egress.Dns) arguments.AddRange(["--dns", Ipv4Cidr.FormatAddress(resolver.Network)]);
                 foreach (var (key, value) in Environment()) arguments.AddRange(["-e", $"{key}={value}"]);
                 arguments.Add(image);
-                changes.CreateIssued = true;
+                changes.CreateAttempt = attempt;
                 var result = backend(arguments, MutationTimeout, SandboxConsoleMode.Stream);
                 if (result.Code != 0) throw Failure($"creating the gateway failed (exit {result.Code})");
                 found = Find() ?? throw Failure("the gateway does not exist after creation");
+                if (found.CreateAttempt != attempt)
+                    throw Failure("the gateway create attempt is unconfirmed");
                 changes.Created = true;
                 changes.Id = found.Id;
                 if (found.State != "created") throw Failure($"the new gateway is in state {found.State}, not created");
@@ -168,7 +174,7 @@ public sealed partial class EgressGateway
             changes.VerificationFailed = false;
             return changes.Created;
         }
-        catch (Exception exception) when (changes.CreateIssued || changes.Started || changes.VerificationFailed)
+        catch (Exception exception) when (changes.CreateAttempt is not null || changes.Started || changes.VerificationFailed)
         {
             var note = ownsRollback ? Rollback(changes, removeCreated: true) : null;
             if (note is not null) throw new WipException(exception.Message + "; " + note, exception);
@@ -180,14 +186,16 @@ public sealed partial class EgressGateway
     /// <summary>Rolls back only this call's gateway changes or an unverified boundary.</summary>
     public string? Rollback(GatewayChanges changes, bool removeCreated)
     {
-        if (!(changes.CreateIssued || changes.Started || changes.VerificationFailed)) return null;
+        if (!(changes.CreateAttempt is not null || changes.Started || changes.VerificationFailed)) return null;
         try
         {
-            // Even a failed or timed-out create may have made an owned container.
+            // Even a failed or timed-out create may have left a container with this token.
             var found = Find();
             if (found is null) return null;
+            if (changes.CreateAttempt is { } attempt && found.CreateAttempt != attempt)
+                return "the gateway create attempt is unconfirmed; inspect status before recovery";
             if (changes.Id is { } id && found.Id != id) return "the gateway was replaced during rollback; inspect status before recovery";
-            if (removeCreated && changes.CreateIssued)
+            if (removeCreated && changes.CreateAttempt is not null)
             {
                 var removed = backend(["remove", "-f", found.Id], MutationTimeout, SandboxConsoleMode.Stream);
                 if (removed.Code != 0) return $"removing the new gateway failed (exit {removed.Code}); inspect status before recovery";
