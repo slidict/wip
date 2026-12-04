@@ -86,6 +86,9 @@ public class EgressGatewayTests
         public bool Ip6Accepts;
         public bool NoMasquerade;
         public string RestartPolicy = "no";
+        public string? DefaultRoute;
+        public long Updated = 1764806400;
+        public string? StartedAt = "2025-12-04T00:00:00.987654321Z";
         private int polls;
 
         public SandboxCommandResult Run(IReadOnlyList<string> argv, TimeSpan timeout, SandboxConsoleMode console)
@@ -178,7 +181,7 @@ public class EgressGatewayTests
             {
                 case ["cat", EgressGateway.StatePath]:
                     if (polls++ < StateAfterPolls) return new(1, "cat: can't open");
-                    return new(0, $"status={Status}\npublic={string.Join(' ', Public)}\nupdated=1764806400\n");
+                    return new(0, $"status={Status}\npublic={string.Join(' ', Public)}\nupdated={Updated}\n");
                 case ["iptables-save", "-t", "filter"]:
                 {
                     var rendered = EgressRules.Render(Egress, Status == "blocked" ? null : Public);
@@ -192,6 +195,8 @@ public class EgressGatewayTests
                 case ["ip", "-o", "addr", "show", "wipin"]:
                     return new(0, "7: wipin    inet 10.231.0.2/24 brd 10.231.0.255 scope global wipin\\       valid_lft forever preferred_lft forever\n" +
                         (AddressMissing ? "" : "7: wipin    inet 10.231.0.1/24 scope global secondary wipin\\       valid_lft forever preferred_lft forever\n"));
+                case ["ip", "-4", "route", "show", "default"]:
+                    return new(0, (DefaultRoute ?? "default via 10.231.1.1 dev wipout ") + "\n");
                 case ["ip", "-o", "link", "show", "wipin"]:
                     return new(0, $"7: wipin: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DEFAULT group default qlen 1000\\    link/ether {(DockerMac ? "02:42:0a:e7:00:02" : "4e:1b:2c:3d:4e:5f")} brd ff:ff:ff:ff:ff:ff\n");
             }
@@ -211,7 +216,7 @@ public class EgressGatewayTests
             {
                 Id = c.Id,
                 Name = c.Name,
-                State = c.State,
+                State = isGateway ? (object)new { Status = c.State, StartedAt } : c.State,
                 Image = "sha256:" + new string('c', 64),
                 Labels = new Dictionary<string, string> { [SandboxLifecycle.OwnerLabel] = c.Owner },
                 Config = new { Image = isGateway ? RecordedGatewayImage ?? c.Image : c.Image, Cmd = Array.Empty<string>() },
@@ -226,7 +231,7 @@ public class EgressGatewayTests
             };
         }
 
-        private static readonly string[] ValueOptions = ["--name", "--label", "--network", "--cap-drop", "--cap-add", "--dns", "--dns-search", "-e", "--cpus", "-m", "-u", "--mount", "--entrypoint"];
+        private static readonly string[] ValueOptions = ["--name", "--restart", "--label", "--network", "--cap-drop", "--cap-add", "--dns", "--dns-search", "-e", "--cpus", "-m", "-u", "--mount", "--entrypoint"];
 
         private static int ImageIndex(IReadOnlyList<string> argv)
         {
@@ -278,10 +283,11 @@ public class EgressGatewayTests
         [
             ["network", "create", "-o", "com.docker.network.bridge.inhibit_ipv4=true", "-o", "com.docker.network.bridge.enable_ip_masquerade=false",
              "--subnet", "10.231.0.0/24", "--gateway", "10.231.0.1", "--label", "io.slidict.wip.owner=v1:test:network:web", SandboxNet],
-            ["network", "create", "--subnet", "10.231.1.0/24", "--label", "io.slidict.wip.owner=v1:test:uplink:web", UplinkNet],
+            ["network", "create", "--subnet", "10.231.1.0/24", "--gateway", "10.231.1.1", "--label", "io.slidict.wip.owner=v1:test:uplink:web", UplinkNet],
             ["create", "--name", Gateway, "--label", "io.slidict.wip.owner=v1:test:gateway:web", "--network", UplinkNet,
-             "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--dns", "1.1.1.1", "--dns", "1.0.0.1",
+             "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--restart", "no", "--dns", "1.1.1.1", "--dns", "1.0.0.1",
              "-e", "WIP_EGRESS_SUBNET=10.231.0.0/24", "-e", "WIP_EGRESS_ADDRESS=10.231.0.1", "-e", "WIP_EGRESS_UPLINK_SUBNET=10.231.1.0/24",
+             "-e", "WIP_EGRESS_UPLINK_GATEWAY=10.231.1.1",
              "-e", "WIP_EGRESS_RULES=" + Base64Rules(fake.Egress), "-e", "WIP_EGRESS_DISCOVERY=", "-e", "WIP_EGRESS_INTERVAL=300", PinnedOverride],
             ["network", "connect", SandboxNet, "gateway-id"],
             ["start", "gateway-id"],
@@ -347,6 +353,33 @@ public class EgressGatewayTests
     }
 
     [Fact]
+    public void AStateFileWrittenInTheStartSecondCounts()
+    {
+        // StartedAt is 00:00:00.98; the file's whole-second stamp is 00:00:00, which is not
+        // earlier once the start is truncated.
+        var (fake, _) = Created(arrange: f => f.Updated = 1764806400);
+        Assert.Equal("running", fake.Containers["sandbox-id"].State);
+    }
+
+    [Fact]
+    public void AStaleStateFileIsWaitedPastUntilTheNewOneIsWritten()
+    {
+        var settings = Settings();
+        var fake = new Fake(settings) { Updated = 1764806000 };
+        var polls = 0;
+        // The previous run's file is read first; the new process replaces it on the third poll.
+        var backend = fake.Run;
+        SandboxBackend counting = (argv, timeout, console) =>
+        {
+            if (argv is ["exec", _, "cat", _] && ++polls == 3) fake.Updated = 1764806401;
+            return backend(argv, timeout, console);
+        };
+        var networks = new NetworkLifecycle(settings, counting, new EgressOptions(new EgressOverlapTests.Sources(), PinnedOverride, StartAttempts: 5, Sleep: _ => { }));
+        Assert.Equal(0, new SandboxLifecycle(settings, counting, null, networks).Create("agent"));
+        Assert.True(polls >= 3);
+    }
+
+    [Fact]
     public void StartWaitsForTheStateFile()
     {
         var (fake, _) = Created(arrange: f => f.StateAfterPolls = 3);
@@ -373,6 +406,11 @@ public class EgressGatewayTests
         ["no masquerade"] = (f => f.NoMasquerade = true, "no MASQUERADE rule"),
         ["restart policy"] = (f => f.RestartPolicy = "always", "restart policy is always"),
         ["state file missing"] = (f => f.StateAfterPolls = 100, "did not write /run/wip-egress/state within 5 seconds"),
+        ["state file from before the start"] = (f => f.Updated = 1764806399, "did not write /run/wip-egress/state within 5 seconds"),
+        ["StartedAt unreadable"] = (f => f.StartedAt = null, "State.StartedAt cannot be read"),
+        ["default route elsewhere"] = (f => f.DefaultRoute = "default via 10.231.1.254 dev wipout", "default route is not exactly 'default via 10.231.1.1 dev wipout'"),
+        ["default route on another interface"] = (f => f.DefaultRoute = "default via 10.231.1.1 dev eth0", "default route is not exactly"),
+        ["two default routes"] = (f => f.DefaultRoute = "default via 10.231.1.1 dev wipout\ndefault via 10.231.0.9 dev wipin", "default route is not exactly"),
     };
 
     public static TheoryData<string> GatewayFaults => new(GatewayFaultRows.Keys);
@@ -515,6 +553,8 @@ public class EgressGatewayTests
         ["extra network"] = (f => f.ExtraGatewayNetwork = "bridge", "not attached to exactly its two networks"),
         ["rule mismatch"] = (f => f.FilterTable = d => d.Replace("-A FORWARD -d 169.254.0.0/16 -i wipin", "-A FORWARD -d 169.254.0.0/24 -i wipin"), "filter table differs"),
         ["missing address"] = (f => f.AddressMissing = true, "next-hop address"),
+        ["stale state file"] = (f => f.Updated = 1764806399, "predates its current start"),
+        ["default route elsewhere"] = (f => f.DefaultRoute = "default via 10.231.1.254 dev wipout", "default route is not exactly"),
         ["default MAC"] = (f => f.DockerMac = true, "Docker's MAC address"),
         ["network removed"] = (f => f.Networks.Remove(UplinkNet), "the egress networks do not exist"),
         ["sandbox capabilities"] = (f => f.Containers["sandbox-id"].CapDrop = ["NET_ADMIN"], "security.cap_drop"),

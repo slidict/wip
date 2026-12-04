@@ -124,7 +124,7 @@ public sealed partial class EgressGateway
                 var arguments = new List<string>
                 {
                     "create", "--name", BackendName, "--label", $"{NetworkLifecycle.OwnerLabel}={Identity}",
-                    "--network", uplinkNetwork, "--cap-drop", "ALL", "--cap-add", "NET_ADMIN",
+                    "--network", uplinkNetwork, "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--restart", "no",
                 };
                 foreach (var resolver in egress.Dns) arguments.AddRange(["--dns", Ipv4Cidr.FormatAddress(resolver.Network)]);
                 foreach (var (key, value) in Environment()) arguments.AddRange(["-e", $"{key}={value}"]);
@@ -147,7 +147,7 @@ public sealed partial class EgressGateway
                 var result = backend(["start", found.Id], MutationTimeout, SandboxConsoleMode.Stream);
                 started = true;
                 if (result.Code != 0) throw Failure($"starting the gateway failed (exit {result.Code})");
-                WaitForState();
+                WaitForState(StartedAt((Find() ?? throw Failure("the gateway disappeared after starting it")).Record));
             }
             Verify(sandboxNetwork, uplinkNetwork);
             return created;
@@ -178,6 +178,7 @@ public sealed partial class EgressGateway
         yield return ("WIP_EGRESS_SUBNET", egress.Subnet.ToString());
         yield return ("WIP_EGRESS_ADDRESS", egress.GatewayAddress);
         yield return ("WIP_EGRESS_UPLINK_SUBNET", egress.UplinkSubnet.ToString());
+        yield return ("WIP_EGRESS_UPLINK_GATEWAY", egress.UplinkGatewayAddress);
         yield return ("WIP_EGRESS_RULES", Convert.ToBase64String(Encoding.UTF8.GetBytes(EgressRules.Render(egress))));
         yield return ("WIP_EGRESS_DISCOVERY", string.Join(' ', egress.Discovery));
         yield return ("WIP_EGRESS_INTERVAL", egress.Interval.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -188,14 +189,19 @@ public sealed partial class EgressGateway
     /// the wait ends is refused: it forwards nothing, and a start that reported success would
     /// leave a sandbox that cannot reach anything with no message saying why.
     /// </summary>
-    private void WaitForState()
+    /// <remarks>
+    /// The file lives in the container's writable layer, so a restarted gateway still holds the
+    /// previous run's until the new process replaces it. Anything written before this start is
+    /// treated as missing.
+    /// </remarks>
+    private void WaitForState(long startedAt)
     {
         GatewayState? last = null;
         for (var attempt = 0; attempt < options.StartAttempts; attempt++)
         {
             if (attempt > 0) (options.Sleep ?? Thread.Sleep)(TimeSpan.FromSeconds(1));
             var result = backend(["exec", BackendName, "cat", StatePath], ProbeTimeout, SandboxConsoleMode.Capture);
-            if (result.Code != 0 || ParseState(result.Output) is not { } state) continue;
+            if (result.Code != 0 || ParseState(result.Output) is not { } state || state.UpdatedAt < startedAt) continue;
             last = state;
             if (egress.Discovery.Count == 0 || state.Status == "active") return;
         }
@@ -234,7 +240,7 @@ public sealed partial class EgressGateway
         if (found.State != "running") throw Failure($"the gateway is not running (state {found.State}); egress is unverified, run sandbox create");
         VerifyContainer(found.Record, sandboxNetwork, uplinkNetwork);
 
-        var (state, table) = ReadConsistentTable();
+        var (state, table) = ReadConsistentTable(StartedAt(found.Record));
         if (egress.Discovery.Count == 0 && (state.Status != "active" || state.Public.Count != 0))
             throw Failure("the state file reports discovery although none is declared");
         if (egress.Discovery.Count != 0 && state.Status == "active" && state.Public.Count == 0)
@@ -255,6 +261,11 @@ public sealed partial class EgressGateway
         var address = $"inet {egress.GatewayAddress}/{egress.Subnet.Prefix} ";
         if (!(Exec("ip", "-o", "addr", "show", EgressRules.InboundInterface) + " ").Contains(address, StringComparison.Ordinal))
             throw Failure($"the gateway does not hold the next-hop address {egress.GatewayAddress} on {EgressRules.InboundInterface}");
+        var route = $"default via {egress.UplinkGatewayAddress} dev {EgressRules.OutboundInterface}";
+        var routes = Exec("ip", "-4", "route", "show", "default").Replace("\r", "").Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Trim()).ToArray();
+        if (routes is not [var only] || only != route)
+            throw Failure($"the gateway's default route is not exactly '{route}' (found '{string.Join("; ", routes)}')");
         var link = Exec("ip", "-o", "link", "show", EgressRules.InboundInterface);
         var mac = MacAddress().Match(link);
         if (!mac.Success) throw Failure($"the MAC address of {EgressRules.InboundInterface} cannot be read");
@@ -329,23 +340,46 @@ public sealed partial class EgressGateway
     /// The state, the table, and the state again; retried once when the two reads differ, so a
     /// rediscovery between them is not mistaken for a mismatch.
     /// </summary>
-    private (GatewayState State, string Table) ReadConsistentTable()
+    private (GatewayState State, string Table) ReadConsistentTable(long startedAt)
     {
         for (var attempt = 0; ; attempt++)
         {
-            var before = ReadState();
+            var before = ReadState(startedAt);
             var table = Exec("iptables-save", "-t", "filter");
-            var after = ReadState();
+            var after = ReadState(startedAt);
             if (before == after) return (before, table);
             if (attempt == 1) throw Failure("the gateway's state changed during both reads; retry");
         }
     }
 
-    private GatewayState ReadState() =>
-        ParseState(Exec("cat", StatePath)) ?? throw Failure($"the gateway's {StatePath} is missing or malformed");
+    private GatewayState ReadState(long startedAt)
+    {
+        var state = ParseState(Exec("cat", StatePath)) ?? throw Failure($"the gateway's {StatePath} is missing or malformed");
+        if (state.UpdatedAt < startedAt)
+            throw Failure($"the gateway's {StatePath} predates its current start (updated={state.Updated}), so it is treated as missing");
+        return state;
+    }
+
+    /// <summary>
+    /// <c>State.StartedAt</c> from inspect, in epoch seconds with the fraction truncated. Throws
+    /// when it cannot be read: without it a stale state file cannot be told from a fresh one.
+    /// </summary>
+    private long StartedAt(JsonElement record)
+    {
+        var text = record.TryGetProperty("State", out var state) && state.ValueKind == JsonValueKind.Object ? Text(state, "StartedAt") : null;
+        var match = text is null ? null : Timestamp().Match(text);
+        if (match is not { Success: true } ||
+            !DateTimeOffset.TryParse(match.Groups[1].Value + match.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var started))
+            throw Failure($"the gateway's State.StartedAt cannot be read ({text ?? "absent"}), so its state file cannot be dated");
+        return started.ToUnixTimeSeconds();
+    }
 
     public sealed record GatewayState(string Status, IReadOnlyList<string> Public, string Updated)
     {
+        /// <summary><c>updated</c> as epoch seconds; the parser has already checked it is digits.</summary>
+        public long UpdatedAt => long.TryParse(Updated, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var value) ? value : long.MaxValue;
+
         public bool Equals(GatewayState? other) =>
             other is not null && Status == other.Status && Updated == other.Updated && Public.SequenceEqual(other.Public);
 
@@ -422,6 +456,10 @@ public sealed partial class EgressGateway
 
     [GeneratedRegex(@"^(?:[a-z0-9][a-z0-9._/:-]*@)?sha256:[0-9a-f]{64}\z", RegexOptions.CultureInvariant)]
     private static partial Regex PinnedReference();
+
+    // Whole seconds and the offset; a fraction of any length is dropped, which truncates.
+    [GeneratedRegex(@"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d)\z", RegexOptions.CultureInvariant)]
+    private static partial Regex Timestamp();
 
     [GeneratedRegex(@"link/ether ([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})", RegexOptions.CultureInvariant)]
     private static partial Regex MacAddress();

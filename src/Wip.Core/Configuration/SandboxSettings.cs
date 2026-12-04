@@ -45,6 +45,12 @@ public sealed record EgressDefinition(
 
     /// <summary>The next-hop address the gateway claims on the sandbox network.</summary>
     public string GatewayAddress => Ipv4Cidr.FormatAddress(Subnet.FirstHost);
+
+    /// <summary>
+    /// The uplink network's gateway, which the gateway container routes through. Declared to
+    /// WSLC rather than left to it, so the container's default route can be checked exactly.
+    /// </summary>
+    public string UplinkGatewayAddress => Ipv4Cidr.FormatAddress(UplinkSubnet.FirstHost);
 }
 
 /// <param name="Internal">

@@ -165,7 +165,7 @@ public sealed class NetworkLifecycle(SandboxSettings settings, SandboxBackend ba
         if (sandboxExists && Inspect(name, backendName) is null)
             throw Failure(name, "an existing network with this name is not owned by wip or does not match the declared egress network; refusing to adopt, recreate or delete it");
         if (uplinkExists && InspectUplink(name) is null)
-            throw Failure(name, "an existing uplink network is not owned by wip or does not match the declared uplink_subnet; refusing to adopt, recreate or delete it");
+            throw Failure(name, "an existing uplink network is not owned by wip or does not match the declared uplink_subnet and its gateway address; refusing to adopt, recreate or delete it");
         if (!sandboxExists || !uplinkExists)
             EgressOverlap.Check(name, egress, [Identity(name), uplinkIdentity], Options.Sources ?? new SystemSubnetSources(backend));
 
@@ -184,12 +184,13 @@ public sealed class NetworkLifecycle(SandboxSettings settings, SandboxBackend ba
             if (!uplinkExists)
             {
                 Mutate(name, created, uplinkName,
-                    ["network", "create", "--subnet", egress.UplinkSubnet.ToString(), "--label", $"{OwnerLabel}={uplinkIdentity}", uplinkName]);
+                    ["network", "create", "--subnet", egress.UplinkSubnet.ToString(), "--gateway", egress.UplinkGatewayAddress,
+                     "--label", $"{OwnerLabel}={uplinkIdentity}", uplinkName]);
             }
             if (Inspect(name, backendName) is null)
                 throw Failure(name, "creation did not produce an owned network with the declared subnet, gateway address and options; no container was started");
             if (InspectUplink(name) is null)
-                throw Failure(name, "creation did not produce an owned uplink network with the declared uplink_subnet; no container was started");
+                throw Failure(name, "creation did not produce an owned uplink network with the declared uplink_subnet and gateway address; no container was started");
             Gateway(name).Ensure(backendName, uplinkName);
             return 0;
         }
@@ -279,7 +280,7 @@ public sealed class NetworkLifecycle(SandboxSettings settings, SandboxBackend ba
         var egress = Definition(name).Egress!;
         var record = Owned(name, EgressGateway.UplinkName(settings.ResourceNamespace!, name), EgressGateway.UplinkIdentity(settings.ResourceNamespace!, name));
         if (record is not { } uplink || !Flag(uplink, "Internal", false)) return null;
-        return SubnetIs(uplink, egress.UplinkSubnet, null) ? uplink : null;
+        return SubnetIs(uplink, egress.UplinkSubnet, egress.UplinkGatewayAddress) ? uplink : null;
     }
 
     private static bool Flag(JsonElement record, string key, bool expected) =>
