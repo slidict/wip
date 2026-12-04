@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -13,13 +14,15 @@ namespace Wip.Execution;
 /// A testing aid, normally <c>WIP_EGRESS_GATEWAY_IMAGE</c>: replaces the pinned image with
 /// another digest-pinned one. Null keeps <see cref="EgressGateway.ImageReference"/>.
 /// </param>
-/// <param name="StartAttempts">How many one-second polls start waits for the state file.</param>
+/// <param name="StartAttempts">How many seconds start waits for the state file.</param>
 /// <param name="Sleep">Waits between polls; null sleeps the thread.</param>
+/// <param name="Clock">Monotonic clock for startup polling; null uses the system clock.</param>
 public sealed record EgressOptions(
     ISubnetSources? Sources = null,
     string? ImageOverride = null,
     int StartAttempts = 60,
-    Action<TimeSpan>? Sleep = null)
+    Action<TimeSpan>? Sleep = null,
+    TimeProvider? Clock = null)
 {
     public const string ImageVariable = "WIP_EGRESS_GATEWAY_IMAGE";
 
@@ -83,16 +86,16 @@ public sealed partial class EgressGateway
     private sealed record Found(string Id, string State, JsonElement Record);
 
     /// <summary>The gateway container, or null when there is none. Throws on one wip does not own.</summary>
-    private Found? Find()
+    private Found? Find(Func<TimeSpan>? probeBudget = null)
     {
-        var listed = Probe(["list", "--all", "--filter", $"name={BackendName}", "--format", "json"]);
+        var listed = Probe(["list", "--all", "--filter", $"name={BackendName}", "--format", "json"], probeBudget?.Invoke());
         var matches = Records(listed, allowEmpty: true).Where(r => Names(r).Contains(BackendName, StringComparer.Ordinal)).ToArray();
         if (matches.Length == 0) return null;
         if (matches.Length != 1) throw Failure("ambiguous gateway identity");
         var id = Text(matches[0], "Id") ?? Text(matches[0], "ID");
         if (string.IsNullOrWhiteSpace(id) || id.StartsWith('-') || id.Any(char.IsControl)) throw Failure("the backend returned an invalid gateway ID");
         if (State(matches[0]) == "deleted") return null;
-        var inspected = Records(Probe(["inspect", "--type", "container", "--format", "json", id]));
+        var inspected = Records(Probe(["inspect", "--type", "container", "--format", "json", id], probeBudget?.Invoke()));
         if (inspected.Count != 1) throw Failure("ambiguous gateway inspection");
         var record = inspected[0];
         if (!Names(record).Contains(BackendName, StringComparer.Ordinal)) throw Failure("gateway identity changed during inspection; retry");
@@ -106,19 +109,27 @@ public sealed partial class EgressGateway
         return state == "deleted" ? null : new(id, state, record);
     }
 
-    /// <summary>
-    /// Leaves the gateway running and verified, creating or starting it as needed. On a
-    /// failure, a gateway this call created is removed and one it started is stopped, so
-    /// nothing it touched is left running unverified.
-    /// </summary>
-    /// <returns>Whether the gateway was freshly created.</returns>
-    public bool Ensure(string sandboxNetwork, string uplinkNetwork)
+    public sealed class GatewayChanges
     {
-        var found = Find();
-        var created = false;
-        var started = false;
+        internal string? Id { get; set; }
+        internal bool CreateIssued { get; set; }
+        public bool Created { get; internal set; }
+        public bool Started { get; internal set; }
+        public bool VerificationFailed { get; internal set; }
+    }
+
+    /// <summary>Leaves the gateway running and verified, creating or starting it as needed.</summary>
+    /// <returns>Whether the gateway was freshly created.</returns>
+    public bool Ensure(string sandboxNetwork, string uplinkNetwork, GatewayChanges? changes = null)
+    {
+        var ownsRollback = changes is null;
+        changes ??= new();
         try
         {
+            changes.VerificationFailed = true;
+            var found = Find();
+            changes.Id = found?.Id;
+            changes.VerificationFailed = false;
             if (found is null)
             {
                 var image = Image;
@@ -130,10 +141,12 @@ public sealed partial class EgressGateway
                 foreach (var resolver in egress.Dns) arguments.AddRange(["--dns", Ipv4Cidr.FormatAddress(resolver.Network)]);
                 foreach (var (key, value) in Environment()) arguments.AddRange(["-e", $"{key}={value}"]);
                 arguments.Add(image);
+                changes.CreateIssued = true;
                 var result = backend(arguments, MutationTimeout, SandboxConsoleMode.Stream);
                 if (result.Code != 0) throw Failure($"creating the gateway failed (exit {result.Code})");
                 found = Find() ?? throw Failure("the gateway does not exist after creation");
-                created = true;
+                changes.Created = true;
+                changes.Id = found.Id;
                 if (found.State != "created") throw Failure($"the new gateway is in state {found.State}, not created");
                 var connected = backend(["network", "connect", sandboxNetwork, found.Id], MutationTimeout, SandboxConsoleMode.Stream);
                 if (connected.Code != 0) throw Failure($"connecting the gateway to the sandbox network failed (exit {connected.Code})");
@@ -145,36 +158,55 @@ public sealed partial class EgressGateway
                     throw Failure($"cannot start the gateway in state {found.State}; run sandbox destroy, confirm absence, then sandbox create");
                 // Checked before it runs: a gateway with the wrong image or privileges is never started.
                 VerifyContainer(found.Record, sandboxNetwork, uplinkNetwork);
+                changes.Started = true;
                 var result = backend(["start", found.Id], MutationTimeout, SandboxConsoleMode.Stream);
-                started = true;
                 if (result.Code != 0) throw Failure($"starting the gateway failed (exit {result.Code})");
-                WaitForState(StartedAt((Find() ?? throw Failure("the gateway disappeared after starting it")).Record));
+                WaitForState(found.Id);
             }
+            changes.VerificationFailed = true;
             Verify(sandboxNetwork, uplinkNetwork);
-            return created;
+            changes.VerificationFailed = false;
+            return changes.Created;
         }
-        catch (WipException exception) when (created || started)
+        catch (Exception exception) when (changes.CreateIssued || changes.Started || changes.VerificationFailed)
         {
-            throw new WipException(exception.Message + "; " + (created ? RemoveFresh(found?.Id) : StopStarted(found?.Id)), exception);
+            var note = ownsRollback ? Rollback(changes, removeCreated: true) : null;
+            if (note is not null) throw new WipException(exception.Message + "; " + note, exception);
+            if (exception is WipException) throw;
+            throw new WipException(exception.Message, exception);
         }
     }
 
-    private string RemoveFresh(string? id)
+    /// <summary>Rolls back only this call's gateway changes or an unverified boundary.</summary>
+    public string? Rollback(GatewayChanges changes, bool removeCreated)
     {
-        if (id is null) return "the gateway create may have left a container; inspect status before recovery";
-        var removed = backend(["remove", "-f", id], MutationTimeout, SandboxConsoleMode.Stream);
-        if (removed.Code != 0) return $"removing the new gateway failed (exit {removed.Code}); inspect status before recovery";
-        return Find() is null ? "the new gateway was removed" : "the new gateway still exists after removal; inspect status before recovery";
+        if (!(changes.CreateIssued || changes.Started || changes.VerificationFailed)) return null;
+        try
+        {
+            // Even a failed or timed-out create may have made an owned container.
+            var found = Find();
+            if (found is null) return null;
+            if (changes.Id is { } id && found.Id != id) return "the gateway was replaced during rollback; inspect status before recovery";
+            if (removeCreated && changes.CreateIssued)
+            {
+                var removed = backend(["remove", "-f", found.Id], MutationTimeout, SandboxConsoleMode.Stream);
+                if (removed.Code != 0) return $"removing the new gateway failed (exit {removed.Code}); inspect status before recovery";
+                return Find() is null ? null : "a gateway still exists after removal; inspect status before recovery";
+            }
+            if (found.State is "created" or "exited") return null;
+            var stopped = backend(["stop", found.Id], MutationTimeout, SandboxConsoleMode.Stream);
+            if (stopped.Code != 0) return $"stopping the gateway failed (exit {stopped.Code}); inspect status before recovery";
+            return Find() is null or { State: "created" or "exited" }
+                ? null
+                : "the gateway is not confirmed stopped; inspect status before recovery";
+        }
+        catch (Exception exception)
+        {
+            return $"gateway rollback was not confirmed ({exception.Message}); inspect status before recovery";
+        }
     }
 
-    private string StopStarted(string? id)
-    {
-        if (id is null) return "inspect status before recovery";
-        var stopped = backend(["stop", id], MutationTimeout, SandboxConsoleMode.Stream);
-        return stopped.Code == 0 ? "the gateway was stopped" : $"stopping the gateway failed (exit {stopped.Code}); inspect status before recovery";
-    }
-
-    private IEnumerable<(string, string)> Environment()
+    private IEnumerable<(string Key, string Value)> Environment()
     {
         yield return ("WIP_EGRESS_SUBNET", egress.Subnet.ToString());
         yield return ("WIP_EGRESS_ADDRESS", egress.GatewayAddress);
@@ -195,19 +227,68 @@ public sealed partial class EgressGateway
     /// previous run's until the new process replaces it. Anything written before this start is
     /// treated as missing.
     /// </remarks>
-    private void WaitForState(long startedAt)
+    private void WaitForState(string id)
     {
+        var clock = options.Clock ?? TimeProvider.System;
+        var start = clock.GetTimestamp();
+        var duration = TimeSpan.FromSeconds(options.StartAttempts);
+        var cadence = TimeSpan.FromSeconds(1);
+        long? startedAt = null;
         GatewayState? last = null;
-        for (var attempt = 0; attempt < options.StartAttempts; attempt++)
+        TimeSpan Remaining() => duration - clock.GetElapsedTime(start);
+
+        TimeSpan Budget()
         {
-            if (attempt > 0) (options.Sleep ?? Thread.Sleep)(TimeSpan.FromSeconds(1));
-            var result = backend(["exec", BackendName, "cat", StatePath], ProbeTimeout, SandboxConsoleMode.Capture);
-            if (result.Code != 0 || ParseState(result.Output) is not { } state || state.UpdatedAt < startedAt) continue;
-            last = state;
-            if (egress.Discovery.Count == 0 || state.Status == "active") return;
+            var remaining = Remaining();
+            if (remaining <= TimeSpan.Zero) throw new TimeoutException();
+            return remaining < ProbeTimeout ? remaining : ProbeTimeout;
+        }
+
+        var first = true;
+        while (true)
+        {
+            var remaining = Remaining();
+            if (remaining <= TimeSpan.Zero) break;
+            if (!first) (options.Sleep ?? Thread.Sleep)(remaining < cadence ? remaining : cadence);
+            first = false;
+            try
+            {
+                var current = Find(Budget) ?? throw Failure("the gateway disappeared after starting it");
+                if (current.Id != id) throw Failure("the gateway was replaced while starting");
+                if (current.State == "exited") throw GatewayExited(current, Remaining());
+                if (current.State != "running") continue;
+                startedAt ??= StartedAt(current.Record);
+                var result = backend(["exec", BackendName, "cat", StatePath], Budget(), SandboxConsoleMode.Capture);
+                if (Remaining() <= TimeSpan.Zero) break;
+                if (result.Code != 0 || ParseState(result.Output) is not { } state || state.UpdatedAt < startedAt) continue;
+                last = state;
+                if (egress.Discovery.Count == 0 || state.Status == "active") return;
+            }
+            catch (TimeoutException)
+            {
+                // A bounded probe may time out before the overall deadline.
+            }
         }
         if (last is null) throw Failure($"the gateway did not write {StatePath} within {options.StartAttempts} seconds");
         throw Failure($"public address discovery has not succeeded (status=blocked) after {options.StartAttempts} seconds; egress stays blocked, so the start was refused");
+    }
+
+    private WipException GatewayExited(Found gateway, TimeSpan remaining)
+    {
+        var code = gateway.Record.TryGetProperty("State", out var state) && state.ValueKind == JsonValueKind.Object &&
+            state.TryGetProperty("ExitCode", out var exitCode) ? exitCode.ToString() : "unknown";
+        var reason = $"the gateway exited during start (exit {code})";
+        if (remaining <= TimeSpan.Zero) return Failure(reason);
+        try
+        {
+            var timeout = TimeSpan.FromSeconds(1);
+            var logs = backend(["logs", gateway.Id], remaining < timeout ? remaining : timeout, SandboxConsoleMode.Capture);
+            if (logs.Code == 0 && !string.IsNullOrWhiteSpace(logs.Output))
+                reason += ": " + string.Join(" | ", logs.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).TakeLast(4));
+        }
+        catch (WipException) { /* Logs are best effort. */ }
+        catch (TimeoutException) { /* Logs are best effort. */ }
+        return Failure(reason);
     }
 
     public int Stop()
@@ -278,8 +359,8 @@ public sealed partial class EgressGateway
     }
 
     /// <summary>
-    /// The static half of the check, from <c>inspect</c> alone: image, privileges, attachments
-    /// and restart policy.
+    /// The static half of the check, from <c>inspect</c> alone: image, privileges, attachments,
+    /// restart policy and egress settings.
     /// </summary>
     private void VerifyContainer(JsonElement record, string sandboxNetwork, string uplinkNetwork)
     {
@@ -299,6 +380,11 @@ public sealed partial class EgressGateway
             throw Failure($"the gateway is not attached to exactly its two networks (inspected [{string.Join(", ", attached)}])");
         if (RestartPolicy(record) is not ("no" or ""))
             throw Failure($"the gateway's restart policy is {RestartPolicy(record) ?? "unreadable"}, not no");
+        var env = Strings(config, "Env") ?? Strings(record, "Env");
+        if (env is null || Environment().Any(pair =>
+                env.Count(value => value.StartsWith(pair.Key + "=", StringComparison.Ordinal)) != 1 ||
+                !env.Contains($"{pair.Key}={pair.Value}", StringComparer.Ordinal)))
+            throw Failure("the egress declaration changed or could not be confirmed; run sandbox destroy, then sandbox create");
     }
 
     /// <summary>
@@ -378,8 +464,8 @@ public sealed partial class EgressGateway
 
     public sealed record GatewayState(string Status, IReadOnlyList<string> Public, string Updated)
     {
-        /// <summary><c>updated</c> as epoch seconds; the parser has already checked it is digits.</summary>
-        public long UpdatedAt => long.TryParse(Updated, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var value) ? value : long.MaxValue;
+        /// <summary><c>updated</c> as epoch seconds.</summary>
+        public long UpdatedAt => long.Parse(Updated, NumberStyles.None, CultureInfo.InvariantCulture);
 
         public bool Equals(GatewayState? other) =>
             other is not null && Status == other.Status && Updated == other.Updated && Public.SequenceEqual(other.Public);
@@ -398,7 +484,8 @@ public sealed partial class EgressGateway
             if (separator <= 0 || !values.TryAdd(raw[..separator], raw[(separator + 1)..])) return null;
         }
         if (!values.TryGetValue("status", out var status) || status is not ("active" or "blocked")) return null;
-        if (!values.TryGetValue("updated", out var updated) || updated.Length == 0 || !updated.All(char.IsAsciiDigit)) return null;
+        if (!values.TryGetValue("updated", out var updated) || !updated.All(char.IsAsciiDigit) ||
+            !long.TryParse(updated, NumberStyles.None, CultureInfo.InvariantCulture, out _)) return null;
         if (!values.TryGetValue("public", out var list)) return null;
         var addresses = list.Split([' ', ','], StringSplitOptions.RemoveEmptyEntries);
         if (addresses.Any(a => Ipv4Cidr.ParseAddress(a) is null)) return null;
@@ -426,9 +513,10 @@ public sealed partial class EgressGateway
         return result.Output;
     }
 
-    private string Probe(IReadOnlyList<string> arguments)
+    private string Probe(IReadOnlyList<string> arguments, TimeSpan? timeout = null)
     {
-        var result = backend(arguments, ProbeTimeout, SandboxConsoleMode.Capture);
+        var result = backend(arguments, timeout ?? ProbeTimeout, SandboxConsoleMode.Capture);
+        if (timeout.HasValue && result.TimedOut) throw new TimeoutException();
         if (result.Code != 0) throw Failure($"gateway probe failed (exit {result.Code}); its state is unknown");
         return result.Output;
     }

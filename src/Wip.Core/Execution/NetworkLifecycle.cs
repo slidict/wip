@@ -50,6 +50,7 @@ public sealed class NetworkLifecycle(SandboxSettings settings, SandboxBackend ba
     private const string EnableMasquerade = "com.docker.network.bridge.enable_ip_masquerade";
 
     public const string OwnerLabel = "io.slidict.wip.owner";
+    internal const string CreateAttemptLabel = "io.slidict.wip.network-create";
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan MutationTimeout = TimeSpan.FromMinutes(2);
 
@@ -65,31 +66,35 @@ public sealed class NetworkLifecycle(SandboxSettings settings, SandboxBackend ba
     {
         Definition(name);
         var backendName = BackendName(settings.ResourceNamespace!, name);
-        var listed = Records(Probe(["network", "list", "--format", "json"]), allowEmpty: true);
-        var matches = listed.Where(r => Text(r, "Name") == backendName).ToArray();
-        if (matches.Length == 0) return new(name, backendName, false, false);
-        if (matches.Length != 1) throw Failure(name, "ambiguous network identity");
-        // `network list` renders Internal as a string and Labels as one flat "k=v,k=v" field.
-        // Both are re-read from `network inspect`, which types them properly; the listing is
-        // only ever used to decide whether a network exists at all.
-        return new(name, backendName, true, Inspect(name, backendName) is not null);
+        if (!Exists(name, backendName)) return new(name, backendName, false, false);
+        // The listing renders Internal as a string. Use the inspected boolean.
+        var inspected = InspectRecord(name, backendName);
+        return new(name, backendName, true, inspected is { } record && Flag(record, "Internal", true));
     }
 
     public int Create(string name)
     {
         var definition = Definition(name);
-        if (definition.Egress is { } egress) return CreateEgress(name, egress);
+        if (BeginEgressCreate(name) is { } attempt)
+        {
+            try { return attempt.Create(); }
+            catch (Exception exception)
+            {
+                if (attempt.Rollback(sandboxAbsent: true) is { } notes)
+                    throw new WipException(exception.Message + "; " + notes, exception);
+                throw;
+            }
+        }
         // There is no non-internal path on purpose: a sandbox cannot reference a network that
         // is not internal (SandboxSettings rejects it), so reaching here with one means the
         // caller bypassed the declaration rather than that a looser mode was requested.
         if (!definition.Internal) throw Failure(name, "only internal networks can be created; declare networks." + name + ".internal: true");
         var backendName = BackendName(settings.ResourceNamespace!, name);
-        var existing = Status(name);
-        if (existing.Exists)
+        if (Exists(name, backendName))
         {
             // Not removed and recreated: a network someone else owns, or one whose boundary
             // is not what was declared, is a condition to report, never one to repair.
-            if (!existing.Internal) throw Failure(name, "an existing network with this name is not owned by wip or not internal; refusing to adopt, recreate or delete it");
+            if (Inspect(name, backendName) is null) throw Failure(name, "an existing network with this name is not owned by wip or not internal; refusing to adopt, recreate or delete it");
             return 0;
         }
         var created = backend(
@@ -99,8 +104,7 @@ public sealed class NetworkLifecycle(SandboxSettings settings, SandboxBackend ba
         // A failed create can still have left a network behind. It is kept for an
         // ownership-checked look, exactly as a failed volume create is.
         if (created.Code != 0) return created.Code;
-        var confirmed = Status(name);
-        if (!confirmed.Exists || !confirmed.Internal)
+        if (!Exists(name, backendName) || Inspect(name, backendName) is null)
             throw Failure(name, "creation did not produce an owned internal network; no container was started");
         return 0;
     }
@@ -109,17 +113,16 @@ public sealed class NetworkLifecycle(SandboxSettings settings, SandboxBackend ba
     {
         if (Definition(name).Egress is not null) return DestroyEgress(name);
         var backendName = BackendName(settings.ResourceNamespace!, name);
-        var status = Status(name);
-        if (!status.Exists) return 0;
+        if (!Exists(name, backendName)) return 0;
         // Removing a network wip does not own, or one whose boundary does not match the
         // declaration, would be destroying someone else's resource on a name collision.
-        if (!status.Internal) throw Failure(name, "an existing network with this name is not owned by wip or not internal; refusing to delete it");
+        if (Inspect(name, backendName) is null) throw Failure(name, "an existing network with this name is not owned by wip or not internal; refusing to delete it");
         // Several sandboxes can share one declared network -- a scanner and its target do --
         // so the first of them being destroyed must leave the boundary standing for the rest.
         // Removal is what the last one does, which is why this is a no-op and not an error.
         if (Attachments(name, backendName) != 0) return 0;
         // WSLC rejects a network that still has attachments. Never force or prune.
-        var removed = backend(["network", "remove", status.BackendName], MutationTimeout, SandboxConsoleMode.Stream);
+        var removed = backend(["network", "remove", backendName], MutationTimeout, SandboxConsoleMode.Stream);
         if (removed.Code != 0) return removed.Code;
         if (Status(name).Exists) throw Failure(name, "network still exists after removal; no further deletion attempted");
         return 0;
@@ -148,84 +151,162 @@ public sealed class NetworkLifecycle(SandboxSettings settings, SandboxBackend ba
 
     private EgressOptions Options => egressOptions ?? EgressOptions.FromEnvironment(System.Environment.GetEnvironmentVariable);
 
-    /// <summary>
-    /// Create and start, in the order that keeps the sandbox side dark until the gateway has
-    /// applied its rules: the overlap check, both networks, their inspection, then the gateway.
-    /// Whatever this call created is removed again if a later step fails.
-    /// </summary>
-    private int CreateEgress(string name, EgressDefinition egress)
+    internal EgressCreateAttempt? BeginEgressCreate(string name) =>
+        Definition(name).Egress is { } egress ? new(this, name, egress) : null;
+
+    /// <summary>Tracks which egress resources one create invocation may roll back.</summary>
+    internal sealed class EgressCreateAttempt
+    {
+        private readonly NetworkLifecycle lifecycle;
+        private readonly string name;
+        private readonly EgressDefinition egress;
+        private readonly List<NetworkCreation> created = [];
+        private readonly EgressGateway.GatewayChanges gatewayChanges = new();
+
+        internal EgressCreateAttempt(NetworkLifecycle lifecycle, string name, EgressDefinition egress)
+        {
+            this.lifecycle = lifecycle;
+            this.name = name;
+            this.egress = egress;
+        }
+
+        public int Create()
+        {
+            lifecycle.CreateEgress(name, egress, created, gatewayChanges);
+            return 0;
+        }
+
+        public string VerifiedBackendName()
+        {
+            try { return lifecycle.VerifiedBackendName(name); }
+            catch (Exception)
+            {
+                gatewayChanges.VerificationFailed = true;
+                throw;
+            }
+        }
+
+        public string? Rollback(bool sandboxAbsent)
+        {
+            var gatewayNote = lifecycle.Gateway(name).Rollback(gatewayChanges, sandboxAbsent);
+            var networkNotes = sandboxAbsent ? lifecycle.RemoveCreated(name, created) : [];
+            if (gatewayNote is not null) networkNotes.Insert(0, gatewayNote);
+            return networkNotes.Count == 0 ? null : string.Join("; ", networkNotes);
+        }
+    }
+
+    private sealed record NetworkCreation(string Name, string Owner, string Attempt)
+    {
+        public string? Id { get; set; }
+    }
+
+    /// <summary>Check overlap, verify both networks, then ensure the gateway.</summary>
+    private void CreateEgress(
+        string name, EgressDefinition egress, List<NetworkCreation> created, EgressGateway.GatewayChanges gatewayChanges)
     {
         // Resolved first, so an invalid override is a configuration error before anything exists.
         EgressGateway.ResolveImage(Options.ImageOverride);
         var backendName = BackendName(settings.ResourceNamespace!, name);
         var uplinkName = EgressGateway.UplinkName(settings.ResourceNamespace!, name);
         var uplinkIdentity = EgressGateway.UplinkIdentity(settings.ResourceNamespace!, name);
-        var sandboxExists = Exists(name, backendName);
-        var uplinkExists = Exists(name, uplinkName);
-        if (sandboxExists && Inspect(name, backendName) is null)
-            throw Failure(name, "an existing network with this name is not owned by wip or does not match the declared egress network; refusing to adopt, recreate or delete it");
-        if (uplinkExists && InspectUplink(name) is null)
-            throw Failure(name, "an existing uplink network is not owned by wip or does not match the declared uplink_subnet and its gateway address; refusing to adopt, recreate or delete it");
-        if (!sandboxExists || !uplinkExists)
-            EgressOverlap.Check(name, egress, [Identity(name), uplinkIdentity], Options.Sources ?? new SystemSubnetSources(backend));
-
-        var created = new List<string>();
+        bool sandboxExists;
+        bool uplinkExists;
+        var sandboxIdentity = Identity(name);
         try
         {
-            if (!sandboxExists)
+            sandboxExists = Exists(name, backendName);
+            uplinkExists = Exists(name, uplinkName);
+            if (sandboxExists && Inspect(name, backendName) is null)
+                throw Failure(name, "an existing network with this name is not owned by wip or does not match the declared egress network; refusing to adopt, recreate or delete it");
+            if (uplinkExists && InspectUplink(name) is null)
+                throw Failure(name, "an existing uplink network is not owned by wip or does not match the declared uplink_subnet and its gateway address; refusing to adopt, recreate or delete it");
+            EgressOverlap.Check(name, egress, new Dictionary<string, string>
             {
-                Mutate(name, created, backendName,
-                [
-                    "network", "create", "-o", $"{InhibitIpv4}=true", "-o", $"{EnableMasquerade}=false",
-                    "--subnet", egress.Subnet.ToString(), "--gateway", egress.GatewayAddress,
-                    "--label", $"{OwnerLabel}={Identity(name)}", backendName,
-                ]);
-            }
-            if (!uplinkExists)
-            {
-                Mutate(name, created, uplinkName,
-                    ["network", "create", "--subnet", egress.UplinkSubnet.ToString(), "--gateway", egress.UplinkGatewayAddress,
-                     "--label", $"{OwnerLabel}={uplinkIdentity}", uplinkName]);
-            }
+                [backendName] = sandboxIdentity,
+                [uplinkName] = uplinkIdentity,
+            }, Options.Sources ?? new SystemSubnetSources(backend));
+        }
+        catch (Exception)
+        {
+            gatewayChanges.VerificationFailed = true;
+            throw;
+        }
+
+        // A separate label distinguishes this invocation from another wip call using the same owner.
+        var attempt = Guid.NewGuid().ToString("N");
+        if (!sandboxExists)
+        {
+            Mutate(name, created, new(backendName, sandboxIdentity, attempt),
+                ["-o", $"{InhibitIpv4}=true", "-o", $"{EnableMasquerade}=false",
+                 "--subnet", egress.Subnet.ToString(), "--gateway", egress.GatewayAddress]);
+        }
+        if (!uplinkExists)
+        {
+            Mutate(name, created, new(uplinkName, uplinkIdentity, attempt),
+                ["--subnet", egress.UplinkSubnet.ToString(), "--gateway", egress.UplinkGatewayAddress]);
+        }
+        try
+        {
             if (Inspect(name, backendName) is null)
                 throw Failure(name, "creation did not produce an owned network with the declared subnet, gateway address and options; no container was started");
             if (InspectUplink(name) is null)
                 throw Failure(name, "creation did not produce an owned uplink network with the declared uplink_subnet and gateway address; no container was started");
-            Gateway(name).Ensure(backendName, uplinkName);
-            return 0;
         }
-        catch (WipException exception) when (created.Count != 0)
+        catch (Exception)
         {
-            throw new WipException(exception.Message + "; " + RemoveCreated(name, created), exception);
+            gatewayChanges.VerificationFailed = true;
+            throw;
         }
+        Gateway(name).Ensure(backendName, uplinkName, gatewayChanges);
     }
 
-    private void Mutate(string name, List<string> created, string backendName, IReadOnlyList<string> arguments)
+    private void Mutate(string name, List<NetworkCreation> created, NetworkCreation pending, IReadOnlyList<string> options)
     {
-        var result = backend(arguments, MutationTimeout, SandboxConsoleMode.Stream);
-        // Recorded before the exit code is read: a failed create can still leave a network.
-        if (Exists(name, backendName)) created.Add(backendName);
-        if (result.Code != 0) throw Failure(name, $"network create exited {result.Code}; no container was started");
+        var result = backend(
+            ["network", "create", .. options, "--label", $"{OwnerLabel}={pending.Owner}",
+             "--label", $"{CreateAttemptLabel}={pending.Attempt}", pending.Name],
+            MutationTimeout, SandboxConsoleMode.Stream);
+        if (result.Code != 0) throw Failure(name, $"network create exited {result.Code}; creation of {pending.Name} is unconfirmed and no container was started");
+
+        // Record the successful command before any probe, so rollback can retry confirmation.
+        created.Add(pending);
+        if (Exists(name, pending.Name)) pending.Id = ConfirmCreation(name, pending);
+        if (pending.Id is null)
+            throw Failure(name, $"creation of network {pending.Name} is unconfirmed; no container was started");
     }
 
-    /// <summary>Removes networks this call created, newest first, never one that something else is attached to.</summary>
-    private string RemoveCreated(string name, List<string> created)
+    private string? ConfirmCreation(string name, NetworkCreation pending)
+    {
+        if (Owned(name, pending.Name, pending.Owner) is not { } record ||
+            Text(record.GetProperty("Labels"), CreateAttemptLabel) != pending.Attempt)
+            return null;
+        var id = Text(record, "Id") ?? Text(record, "ID");
+        if (string.IsNullOrWhiteSpace(id) || id.StartsWith('-') || id.Any(char.IsControl) ||
+            (pending.Id is not null && id != pending.Id))
+            return null;
+        return id;
+    }
+
+    /// <summary>Removes attributable networks newest first, keeping any with attachments.</summary>
+    private List<string> RemoveCreated(string name, List<NetworkCreation> created)
     {
         var notes = new List<string>();
-        foreach (var backendName in Enumerable.Reverse(created))
+        foreach (var pending in Enumerable.Reverse(created))
         {
             try
             {
-                if (Attachments(name, backendName) != 0) { notes.Add($"network {backendName} still has attachments and was kept"); continue; }
-                var removed = backend(["network", "remove", backendName], MutationTimeout, SandboxConsoleMode.Stream);
-                notes.Add(removed.Code == 0 ? $"network {backendName} was removed" : $"removing network {backendName} failed (exit {removed.Code})");
+                var id = ConfirmCreation(name, pending);
+                if (id is null) { notes.Add($"creation of network {pending.Name} is unconfirmed; it was kept"); continue; }
+                if (Attachments(name, pending.Name) != 0) { notes.Add($"network {pending.Name} still has attachments and was kept"); continue; }
+                var removed = backend(["network", "remove", id], MutationTimeout, SandboxConsoleMode.Stream);
+                if (removed.Code != 0) notes.Add($"removing network {pending.Name} failed (exit {removed.Code})");
             }
-            catch (WipException exception)
+            catch (Exception exception)
             {
-                notes.Add($"network {backendName} was kept ({exception.Message})");
+                notes.Add($"network {pending.Name} was kept because rollback could not confirm or remove it ({exception.Message})");
             }
         }
-        return string.Join("; ", notes);
+        return notes;
     }
 
     /// <summary>The sandbox, then the gateway, then both networks, each only when owned.</summary>
@@ -261,8 +342,7 @@ public sealed class NetworkLifecycle(SandboxSettings settings, SandboxBackend ba
         return matches == 1;
     }
 
-    /// <summary>The inspected record of a network carrying <paramref name="identity"/>, or null.</summary>
-    private JsonElement? Owned(string name, string backendName, string identity)
+    private JsonElement? InspectRecord(string name, string backendName)
     {
         var result = backend(["network", "inspect", "--format", "json", backendName], ProbeTimeout, SandboxConsoleMode.Capture);
         if (result.Code != 0) return null;
@@ -270,7 +350,15 @@ public sealed class NetworkLifecycle(SandboxSettings settings, SandboxBackend ba
         if (records.Count != 1) return null;
         var record = records[0];
         if (Text(record, "Name") != backendName) throw Failure(name, "network identity changed during inspection; retry status");
-        if (!record.TryGetProperty("Labels", out var labels) || labels.ValueKind != JsonValueKind.Object) return null;
+        return record;
+    }
+
+    /// <summary>The inspected record of a network carrying <paramref name="identity"/>, or null.</summary>
+    private JsonElement? Owned(string name, string backendName, string identity)
+    {
+        if (InspectRecord(name, backendName) is not { } record ||
+            !record.TryGetProperty("Labels", out var labels) || labels.ValueKind != JsonValueKind.Object)
+            return null;
         return Text(labels, OwnerLabel) == identity ? record : null;
     }
 
@@ -378,16 +466,8 @@ public sealed class NetworkLifecycle(SandboxSettings settings, SandboxBackend ba
                 return null;
             return SubnetIs(owned, egress.Subnet, egress.GatewayAddress) ? owned : null;
         }
-        var result = backend(["network", "inspect", "--format", "json", backendName], ProbeTimeout, SandboxConsoleMode.Capture);
-        if (result.Code != 0) return null;
-        var records = Records(result.Output, allowEmpty: true);
-        if (records.Count != 1) return null;
-        var record = records[0];
-        if (Text(record, "Name") != backendName) throw Failure(name, "network identity changed during inspection; retry status");
-        if (!record.TryGetProperty("Internal", out var isInternal) || isInternal.ValueKind != JsonValueKind.True) return null;
-        if (!record.TryGetProperty("Labels", out var labels) || labels.ValueKind != JsonValueKind.Object) return null;
-        if (Text(labels, OwnerLabel) != Identity(name)) return null;
-        return record;
+        var record = Owned(name, backendName, Identity(name));
+        return record is { } ownedInternal && Flag(ownedInternal, "Internal", true) ? record : null;
     }
 
     private string Probe(IReadOnlyList<string> arguments)

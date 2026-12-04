@@ -50,6 +50,7 @@ public sealed record SandboxStatus(
 
     /// <summary>The recorded resource and privilege limits; fields that cannot be read are null.</summary>
     public ContainerLimits Limits { get; init; } = new(null, null, null, null);
+    internal string? CreateAttempt { get; init; }
 }
 
 /// <summary>How a backend invocation uses wip's own console.</summary>
@@ -83,6 +84,7 @@ public sealed class SandboxLifecycle(
     INetworkLifecycle? networks = null)
 {
     public const string OwnerLabel = "io.slidict.wip.owner";
+    internal const string CreateAttemptLabel = "io.slidict.wip.sandbox-create";
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan MutationTimeout = TimeSpan.FromMinutes(2);
 
@@ -130,47 +132,80 @@ public sealed class SandboxLifecycle(
         {
             Command = ExtractArgv(record, "Cmd"),
             Entrypoint = ExtractArgv(record, "Entrypoint"),
-            Limits = ExtractLimits(record)
+            Limits = ExtractLimits(record),
+            CreateAttempt = Text(labels, CreateAttemptLabel)
         };
     }
 
     public int Create(string name)
     {
-        if (Egress(Definition(name)) is null) return CreateSandbox(name);
-        // An egress sandbox's gateway is started before the sandbox. If the sandbox then fails,
-        // the gateway is stopped too, so a failed create leaves nothing running.
+        var definition = Definition(name);
+        if (Egress(definition) is null || networks is not NetworkLifecycle lifecycle)
+            return CreateSandbox(name);
+        var attempt = lifecycle.BeginEgressCreate(definition.Network!)!;
+        var changes = new SandboxCreateChanges();
         int code;
         try
         {
-            code = CreateSandbox(name);
+            code = CreateSandbox(name, attempt, changes);
         }
-        // A configuration error is raised before anything starts, so there is nothing to stop.
-        catch (WipException exception) when (exception is not ConfigException)
+        catch (Exception exception) when (exception is not ConfigException)
         {
-            if (StopGatewayAfterFailure(name) is { } note) throw new WipException(exception.Message + "; " + note, exception);
+            if (RollbackCreate(name, attempt, changes) is { } note)
+                throw new WipException(exception.Message + "; " + note, exception);
             throw;
         }
-        if (code != 0 && StopGatewayAfterFailure(name) is { } failed)
+        if (code != 0 && RollbackCreate(name, attempt, changes) is { } failed)
             throw Failure(name, $"create exited {code}; {failed}");
         return code;
     }
 
-    /// <summary>Null when the gateway is stopped or absent; otherwise why it could not be stopped.</summary>
-    private string? StopGatewayAfterFailure(string name)
+    private sealed class SandboxCreateChanges
     {
-        var networkName = Definition(name).Network!;
-        try
-        {
-            var code = networks?.Stop(networkName) ?? 0;
-            return code == 0 ? null : $"stopping the egress gateway exited {code}; inspect status before recovery";
-        }
-        catch (WipException exception)
-        {
-            return $"the egress gateway could not be stopped ({exception.Message}); inspect status before recovery";
-        }
+        public string? CreateAttempt { get; set; }
+        public string? StartedId { get; set; }
     }
 
-    private int CreateSandbox(string name)
+    private string? RollbackCreate(string name, NetworkLifecycle.EgressCreateAttempt attempt, SandboxCreateChanges changes)
+    {
+        var notes = new List<string>();
+        var absent = false;
+        try
+        {
+            var current = Status(name);
+            if (current.Id is { } id)
+            {
+                var createdHere = changes.CreateAttempt is { } token && current.CreateAttempt == token;
+                if ((createdHere || id == changes.StartedId) && current.State == "running")
+                {
+                    var stopped = backend(["stop", id], MutationTimeout, SandboxConsoleMode.Stream);
+                    if (stopped.Code != 0)
+                        throw Failure(name, $"stopping the sandbox during rollback exited {stopped.Code}");
+                    current = Status(name);
+                    if (current.Id == id && current.State != "exited")
+                        throw Failure(name, "the sandbox did not stop during rollback");
+                }
+                if (createdHere && current.Id == id && current.State is "created" or "exited")
+                {
+                    var removed = backend(["remove", "-f", id], MutationTimeout, SandboxConsoleMode.Stream);
+                    if (removed.Code != 0)
+                        throw Failure(name, $"removing the sandbox during rollback exited {removed.Code}");
+                    current = Status(name);
+                    if (current.Id == id)
+                        throw Failure(name, "the sandbox still exists after rollback removal");
+                }
+            }
+            absent = current.Id is null;
+        }
+        catch (Exception exception)
+        {
+            notes.Add($"sandbox rollback could not be confirmed ({exception.Message}); inspect status before recovery");
+        }
+        if (attempt.Rollback(absent) is { } networkNote) notes.Add(networkNote);
+        return notes.Count == 0 ? null : string.Join("; ", notes);
+    }
+
+    private int CreateSandbox(string name, NetworkLifecycle.EgressCreateAttempt? attempt = null, SandboxCreateChanges? changes = null)
     {
         var definition = Effective(Definition(name));
         if (definition.Image.StartsWith('-')) throw new ConfigException("Sandbox image must not start with '-'");
@@ -186,7 +221,7 @@ public sealed class SandboxLifecycle(
         // Before the container, and before any volume is touched: the declared boundary has to
         // exist and be verifiable, or nothing starts. There is no path from here that falls
         // back to the backend's default bridge.
-        var isolatedNetwork = PrepareNetwork(name, definition);
+        var isolatedNetwork = PrepareNetwork(name, definition, attempt);
         var existing = Status(name);
         if (existing.Id is not null)
         {
@@ -208,6 +243,7 @@ public sealed class SandboxLifecycle(
             }
             if (existing.State is not ("created" or "exited"))
                 throw Failure(name, $"cannot start state {existing.State}; run sandbox destroy, confirm absence, then sandbox create");
+            if (changes is not null) changes.StartedId = existing.Id;
             var started = backend(["start", existing.Id], MutationTimeout, SandboxConsoleMode.Stream);
             if (started.Code != 0) return started.Code;
         }
@@ -219,6 +255,11 @@ public sealed class SandboxLifecycle(
             var runArgs = limited
                 ? new List<string> { "create", "--name", existing.BackendName, "--label", $"{OwnerLabel}={Identity(name)}" }
                 : new List<string> { "run", "--name", existing.BackendName, "-d", "--label", $"{OwnerLabel}={Identity(name)}" };
+            if (changes is not null)
+            {
+                changes.CreateAttempt = Guid.NewGuid().ToString("N");
+                runArgs.AddRange(["--label", $"{CreateAttemptLabel}={changes.CreateAttempt}"]);
+            }
             if (isolatedNetwork is not null)
             {
                 runArgs.Add("--network");
@@ -253,15 +294,22 @@ public sealed class SandboxLifecycle(
             runArgs.Add(definition.Image);
             if (definition.Command is { } command) runArgs.AddRange(command);
             var created = backend(runArgs, MutationTimeout, SandboxConsoleMode.Stream);
-            // Even a failed/timed-out run can leave a container. Keep it for ownership-checked recovery.
+            // The egress rollback can identify a container left by a failed create.
             if (created.Code != 0) return created.Code;
             if (limited)
             {
                 var recorded = Status(name);
                 if (recorded.Id is null || recorded.State != "created")
                     throw Failure(name, $"create did not leave a created container (state {recorded.State}); nothing was started, inspect status before recovery");
+                if (changes is not null && recorded.CreateAttempt != changes.CreateAttempt)
+                    throw Failure(name, "the created sandbox could not be attributed to this call; nothing was started");
+                if (Egress(definition) is not null)
+                    VerifyExistingNetworks(name, recorded, isolatedNetwork);
                 if (LimitMismatches(definition, recorded) is { } detail)
-                    throw Failure(name, RemoveUnstarted(name, recorded.Id, volumeDefs, detail));
+                    throw Failure(name, changes is not null
+                        ? $"WSLC did not record the declared {detail}; the restriction is unverified"
+                        : RemoveUnstarted(name, recorded.Id, volumeDefs, detail));
+                if (changes is not null) changes.StartedId = recorded.Id;
                 var started = backend(["start", recorded.Id], MutationTimeout, SandboxConsoleMode.Stream);
                 if (started.Code != 0) return started.Code;
             }
@@ -404,15 +452,15 @@ public sealed class SandboxLifecycle(
     /// unverified boundary must stop the operation, because the alternative -- carrying on
     /// without <c>--network</c> -- is the backend's default bridge, which is unrestricted.
     /// </summary>
-    private string? PrepareNetwork(string name, SandboxDefinition definition)
+    private string? PrepareNetwork(string name, SandboxDefinition definition, NetworkLifecycle.EgressCreateAttempt? attempt)
     {
         if (definition.Network is not { } networkName) return null;
         if (networks is null)
             throw new ConfigException($"Sandbox {name}: network lifecycle is not configured; no container was created");
-        var code = networks.Create(networkName);
+        var code = attempt?.Create() ?? networks.Create(networkName);
         if (code != 0)
             throw Failure(name, $"network {networkName} could not be created (exit {code}); isolation is unverified so no container was started");
-        return networks.VerifiedBackendName(networkName);
+        return attempt?.VerifiedBackendName() ?? networks.VerifiedBackendName(networkName);
     }
 
     /// <summary>

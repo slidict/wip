@@ -106,11 +106,11 @@ public sealed class SystemSubnetSources(SandboxBackend backend) : ISubnetSources
     private static WipException Unreadable(string reason) => new($"Egress subnets cannot be checked for overlap: {reason}; nothing was created");
 }
 
-/// <summary>The check an egress network's declared subnets pass before anything is created.</summary>
+/// <summary>Checks declared egress subnets before creation or reuse.</summary>
 public static class EgressOverlap
 {
-    /// <param name="ownOwners">The owner labels of this network's own two WSLC networks, which are skipped.</param>
-    public static void Check(string network, EgressDefinition egress, IReadOnlyCollection<string> ownOwners, ISubnetSources sources)
+    /// <param name="ownNetworks">Backend names and owner labels of the two WSLC networks to skip.</param>
+    public static void Check(string network, EgressDefinition egress, IReadOnlyDictionary<string, string> ownNetworks, ISubnetSources sources)
     {
         IReadOnlyList<BackendSubnet> backendSubnets;
         IReadOnlyList<HostSubnet> hostSubnets;
@@ -127,7 +127,7 @@ public static class EgressOverlap
         {
             foreach (var existing in backendSubnets)
             {
-                if (existing.Owner is { } owner && ownOwners.Contains(owner)) continue;
+                if (ownNetworks.TryGetValue(existing.Network, out var owner) && existing.Owner == owner) continue;
                 if (declared.Overlaps(existing.Subnet))
                     throw new WipException($"Network {network}: egress.{key} {declared} overlaps WSLC network {existing.Network} ({existing.Subnet}); nothing was created");
             }

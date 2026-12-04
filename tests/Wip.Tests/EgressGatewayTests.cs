@@ -42,6 +42,7 @@ public class EgressGatewayTests
     private sealed class Network
     {
         public required string Owner;
+        public string? CreateAttempt;
         public bool Internal;
         public Dictionary<string, string> Options = [];
         public string? Subnet;
@@ -54,10 +55,13 @@ public class EgressGatewayTests
         public required string Name;
         public required string Owner;
         public required string Image;
+        public List<string> Env = [];
         public string State = "created";
         public List<string> CapAdd = [];
         public List<string> CapDrop = [];
         public List<string> Networks = [];
+        public List<SandboxMount> Mounts = [];
+        public string? SandboxCreateAttempt;
     }
 
     /// <summary>
@@ -70,6 +74,10 @@ public class EgressGatewayTests
         public readonly Dictionary<string, Network> Networks = [];
         public readonly Dictionary<string, Container> Containers = [];
         public readonly EgressDefinition Egress;
+        public bool FailConfirmationList;
+        public int NetworkCreateCode;
+        public bool MismatchedCreateAttempt;
+        private bool networkCreateJustRan;
 
         public Fake(SandboxSettings settings) => Egress = settings.Networks.Single().Egress!;
 
@@ -77,6 +85,7 @@ public class EgressGatewayTests
         public List<string>? RecordedGatewayCapAdd;
         public string? ExtraGatewayNetwork;
         public bool SandboxDropsNothing;
+        public bool SandboxExtraNetwork;
         public string Status = "active";
         public List<string> Public = [];
         public Func<string, string>? FilterTable;
@@ -89,6 +98,7 @@ public class EgressGatewayTests
         public string? DefaultRoute;
         public long Updated = 1764806400;
         public string? StartedAt = "2025-12-04T00:00:00.987654321Z";
+        public int? ExitOnStart;
         private int polls;
 
         public SandboxCommandResult Run(IReadOnlyList<string> argv, TimeSpan timeout, SandboxConsoleMode console)
@@ -97,6 +107,11 @@ public class EgressGatewayTests
             switch (argv.ToArray())
             {
                 case ["network", "list", ..]:
+                    if (networkCreateJustRan)
+                    {
+                        networkCreateJustRan = false;
+                        if (FailConfirmationList) return new(1, "");
+                    }
                     return new(0, JsonSerializer.Serialize(Networks.Select(n => new { Name = n.Key, Internal = n.Value.Internal ? "true" : "false" })));
                 case ["network", "inspect", "--format", "json", var name]:
                     if (!Networks.TryGetValue(name, out var network)) return new(1, "");
@@ -105,9 +120,14 @@ public class EgressGatewayTests
                         new
                         {
                             Name = name,
+                            Id = "id-" + name,
                             Internal = network.Internal,
                             Options = network.Options,
-                            Labels = new Dictionary<string, string> { [NetworkLifecycle.OwnerLabel] = network.Owner },
+                            Labels = new Dictionary<string, string?>
+                            {
+                                [NetworkLifecycle.OwnerLabel] = network.Owner,
+                                [NetworkLifecycle.CreateAttemptLabel] = network.CreateAttempt,
+                            },
                             IPAM = new { Config = new[] { new { Subnet = network.Subnet, Gateway = network.GatewayAddress ?? "" } } },
                         },
                     }));
@@ -118,14 +138,18 @@ public class EgressGatewayTests
                         if (argv[i] == "-o") created.Options[argv[i + 1].Split('=')[0]] = argv[i + 1].Split('=')[1];
                     created.Subnet = Value(argv, "--subnet");
                     created.GatewayAddress = Value(argv, "--gateway");
+                    created.CreateAttempt = NetworkCreateCode != 0 || MismatchedCreateAttempt
+                        ? "another-attempt"
+                        : Values(argv, "--label").SingleOrDefault(label => label.StartsWith(NetworkLifecycle.CreateAttemptLabel + "=", StringComparison.Ordinal))?.Split('=', 2)[1];
                     Networks[argv[^1]] = created;
-                    return new(0, "");
+                    networkCreateJustRan = true;
+                    return new(NetworkCreateCode, "");
                 }
                 case ["network", "connect", var net, var id]:
                     Containers.Values.Single(c => c.Id == id).Networks.Add(net);
                     return new(0, "");
                 case ["network", "remove", var removed]:
-                    Networks.Remove(removed);
+                    Networks.Remove(removed.StartsWith("id-", StringComparison.Ordinal) ? removed[3..] : removed);
                     return new(0, "");
                 case ["list", "--all", "--filter", var filter, ..]:
                 {
@@ -147,15 +171,23 @@ public class EgressGatewayTests
                         Name = name,
                         Owner = Value(argv, "--label")!.Split('=', 2)[1],
                         Image = argv[imageIndex],
+                        Env = Values(argv, "-e"),
                         CapAdd = Values(argv, "--cap-add"),
                         CapDrop = SandboxDropsNothing && !isGateway ? [] : Values(argv, "--cap-drop"),
                         Networks = Values(argv, "--network"),
+                        Mounts = Values(argv, "--mount").Select(m => m.Split(','))
+                            .Where(m => m is ["type=volume", _, _])
+                            .Select(m => new SandboxMount("volume", m[1]["source=".Length..], m[2]["target=".Length..])).ToList(),
+                        SandboxCreateAttempt = Values(argv, "--label")
+                            .SingleOrDefault(label => label.StartsWith(SandboxLifecycle.CreateAttemptLabel + "=", StringComparison.Ordinal))
+                            ?.Split('=', 2)[1],
                     };
+                    if (!isGateway && SandboxExtraNetwork) container.Networks.Add("bridge");
                     Containers[container.Id] = container;
                     return new(0, "");
                 }
                 case ["start", var id]:
-                    Containers[id].State = "running";
+                    Containers[id].State = id == "gateway-id" && ExitOnStart is not null ? "exited" : "running";
                     if (id == "gateway-id") polls = 0;
                     return new(0, "");
                 case ["stop", var id]:
@@ -164,6 +196,8 @@ public class EgressGatewayTests
                 case ["remove", "-f", var id]:
                     Containers.Remove(id);
                     return new(0, "");
+                case ["logs", "gateway-id"]:
+                    return new(0, "container startup failed");
                 case ["exec", var target, .. var command] when target == Gateway:
                     return GatewayExec(command);
                 case ["exec", ..]:
@@ -216,17 +250,18 @@ public class EgressGatewayTests
             {
                 Id = c.Id,
                 Name = c.Name,
-                State = isGateway ? (object)new { Status = c.State, StartedAt } : c.State,
+                State = isGateway ? (object)new { Status = c.State, StartedAt, ExitCode = ExitOnStart ?? 0 } : c.State,
                 Image = "sha256:" + new string('c', 64),
-                Labels = new Dictionary<string, string> { [SandboxLifecycle.OwnerLabel] = c.Owner },
-                Config = new { Image = isGateway ? RecordedGatewayImage ?? c.Image : c.Image, Cmd = Array.Empty<string>() },
+                Labels = new Dictionary<string, string?>
+                    { [SandboxLifecycle.OwnerLabel] = c.Owner, [SandboxLifecycle.CreateAttemptLabel] = c.SandboxCreateAttempt },
+                Config = new { Image = isGateway ? RecordedGatewayImage ?? c.Image : c.Image, Cmd = Array.Empty<string>(), c.Env },
                 HostConfig = new
                 {
                     CapAdd = isGateway ? RecordedGatewayCapAdd ?? c.CapAdd : c.CapAdd,
                     CapDrop = c.CapDrop,
                     RestartPolicy = new { Name = RestartPolicy },
                 },
-                Mounts = Array.Empty<object>(),
+                Mounts = c.Mounts,
                 NetworkSettings = new { Networks = networks },
             };
         }
@@ -253,11 +288,12 @@ public class EgressGatewayTests
             c[0] is "create" or "start" or "stop" or "remove" || c is ["network", "create" or "connect" or "remove", ..]);
     }
 
-    private static (SandboxLifecycle Sandboxes, NetworkLifecycle Networks) Lifecycle(Fake fake, SandboxSettings settings, EgressOverlapTests.Sources? sources = null, string? image = PinnedOverride)
+    private static (SandboxLifecycle Sandboxes, NetworkLifecycle Networks) Lifecycle(Fake fake, SandboxSettings settings, EgressOverlapTests.Sources? sources = null, string? image = PinnedOverride, IVolumeLifecycle? volumes = null)
     {
-        var options = new EgressOptions(sources ?? new EgressOverlapTests.Sources(), image, StartAttempts: 5, Sleep: _ => { });
+        var clock = new PollClock();
+        var options = new EgressOptions(sources ?? new EgressOverlapTests.Sources(), image, StartAttempts: 5, Sleep: clock.Advance, Clock: clock);
         var networks = new NetworkLifecycle(settings, fake.Run, options);
-        return (new SandboxLifecycle(settings, fake.Run, null, networks), networks);
+        return (new SandboxLifecycle(settings, fake.Run, volumes, networks), networks);
     }
 
     private static (Fake Fake, SandboxLifecycle Sandboxes) Created(string discovery = "[]", Action<Fake>? arrange = null)
@@ -272,6 +308,66 @@ public class EgressGatewayTests
 
     private static string Base64Rules(EgressDefinition egress) => Convert.ToBase64String(Encoding.UTF8.GetBytes(EgressRules.Render(egress)));
 
+    [Fact]
+    public void EgressStatusReportsTheInspectedNetworkAsNonInternal()
+    {
+        var (fake, _) = Created();
+        var status = Lifecycle(fake, Settings()).Networks.Status("web");
+
+        Assert.True(status.Exists);
+        Assert.False(status.Internal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReusingBothNetworksChecksOverlapAgain(bool unreadable)
+    {
+        var (fake, _) = Created();
+        var sources = new EgressOverlapTests.Sources
+        {
+            Backend =
+            [
+                new(SandboxNet, fake.Networks[SandboxNet].Owner, Ipv4Cidr.Parse("10.231.0.0/24")!.Value),
+                new(UplinkNet, fake.Networks[UplinkNet].Owner, Ipv4Cidr.Parse("10.231.1.0/24")!.Value),
+            ],
+            Host = [new("overlapping-host", Ipv4Cidr.Parse("10.231.1.0/24")!.Value)],
+            HostUnreadable = unreadable,
+        };
+        fake.Calls.Clear();
+        var error = Assert.Throws<WipException>(() => Lifecycle(fake, Settings(), sources).Sandboxes.Create("agent"));
+
+        Assert.Contains(unreadable ? "cannot be checked for overlap" : "overlaps host interface overlapping-host", error.Message);
+        Assert.DoesNotContain(fake.Mutations, command => command[0] == "start");
+    }
+
+    [Fact]
+    public void AFailedConfirmationListStillRemovesTheOwnedNetworkById()
+    {
+        var settings = Settings();
+        var fake = new Fake(settings) { FailConfirmationList = true };
+        var error = Assert.Throws<WipException>(() => Lifecycle(fake, settings).Sandboxes.Create("agent"));
+
+        Assert.Contains("Network probe failed", error.Message);
+        Assert.Contains(fake.Mutations, command => command is ["network", "remove", var id] && id == "id-" + SandboxNet);
+        AssertNothingLeft(fake);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(0)]
+    public void AConcurrentNetworkWithTheSameOwnerIsNeverRemoved(int createCode)
+    {
+        var settings = Settings();
+        var fake = new Fake(settings) { NetworkCreateCode = createCode, MismatchedCreateAttempt = true };
+        var error = Assert.Throws<WipException>(() => Lifecycle(fake, settings).Sandboxes.Create("agent"));
+
+        Assert.Contains(createCode == 0 ? "unconfirmed" : "network create exited 1", error.Message);
+        Assert.Equal("another-attempt", fake.Networks[SandboxNet].CreateAttempt);
+        Assert.DoesNotContain(fake.Mutations, command => command is ["network", "remove", ..]);
+        Assert.Empty(fake.Containers);
+    }
+
     // --- create: the full argv, in order -----------------------------------------------
 
     [Fact]
@@ -282,8 +378,10 @@ public class EgressGatewayTests
         Assert.Equal(
         [
             ["network", "create", "-o", "com.docker.network.bridge.inhibit_ipv4=true", "-o", "com.docker.network.bridge.enable_ip_masquerade=false",
-             "--subnet", "10.231.0.0/24", "--gateway", "10.231.0.1", "--label", "io.slidict.wip.owner=v1:test:network:web", SandboxNet],
-            ["network", "create", "--subnet", "10.231.1.0/24", "--gateway", "10.231.1.1", "--label", "io.slidict.wip.owner=v1:test:uplink:web", UplinkNet],
+             "--subnet", "10.231.0.0/24", "--gateway", "10.231.0.1", "--label", "io.slidict.wip.owner=v1:test:network:web",
+             "--label", $"{NetworkLifecycle.CreateAttemptLabel}={fake.Networks[SandboxNet].CreateAttempt}", SandboxNet],
+            ["network", "create", "--subnet", "10.231.1.0/24", "--gateway", "10.231.1.1", "--label", "io.slidict.wip.owner=v1:test:uplink:web",
+             "--label", $"{NetworkLifecycle.CreateAttemptLabel}={fake.Networks[UplinkNet].CreateAttempt}", UplinkNet],
             ["create", "--name", Gateway, "--label", "io.slidict.wip.owner=v1:test:gateway:web", "--network", UplinkNet,
              "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--restart", "no", "--dns", "1.1.1.1", "--dns", "1.0.0.1",
              "-e", "WIP_EGRESS_SUBNET=10.231.0.0/24", "-e", "WIP_EGRESS_ADDRESS=10.231.0.1", "-e", "WIP_EGRESS_UPLINK_SUBNET=10.231.1.0/24",
@@ -291,7 +389,8 @@ public class EgressGatewayTests
              "-e", "WIP_EGRESS_RULES=" + Base64Rules(fake.Egress), "-e", "WIP_EGRESS_DISCOVERY=", "-e", "WIP_EGRESS_INTERVAL=300", PinnedOverride],
             ["network", "connect", SandboxNet, "gateway-id"],
             ["start", "gateway-id"],
-            ["create", "--name", Sandbox, "--label", "io.slidict.wip.owner=v1:test:sandbox:agent", "--network", SandboxNet,
+            ["create", "--name", Sandbox, "--label", "io.slidict.wip.owner=v1:test:sandbox:agent",
+             "--label", $"{SandboxLifecycle.CreateAttemptLabel}={fake.Containers["sandbox-id"].SandboxCreateAttempt}", "--network", SandboxNet,
              "--dns", "1.1.1.1", "--dns", "1.0.0.1", "--dns-search", ".", "--cap-drop", "NET_ADMIN", "--cap-drop", "NET_RAW", "fixture:latest"],
             ["start", "sandbox-id"],
         ], mutations);
@@ -374,7 +473,8 @@ public class EgressGatewayTests
             if (argv is ["exec", _, "cat", _] && ++polls == 3) fake.Updated = 1764806401;
             return backend(argv, timeout, console);
         };
-        var networks = new NetworkLifecycle(settings, counting, new EgressOptions(new EgressOverlapTests.Sources(), PinnedOverride, StartAttempts: 5, Sleep: _ => { }));
+        var clock = new PollClock();
+        var networks = new NetworkLifecycle(settings, counting, new EgressOptions(new EgressOverlapTests.Sources(), PinnedOverride, StartAttempts: 5, Sleep: clock.Advance, Clock: clock));
         Assert.Equal(0, new SandboxLifecycle(settings, counting, null, networks).Create("agent"));
         Assert.True(polls >= 3);
     }
@@ -384,6 +484,93 @@ public class EgressGatewayTests
     {
         var (fake, _) = Created(arrange: f => f.StateAfterPolls = 3);
         Assert.True(fake.Calls.Count(c => c is ["exec", _, "cat", _]) >= 4);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFailedGatewayCreateRemovesAnOwnedContainerItLeftBehind(bool throws)
+    {
+        var fake = new Fake(Settings());
+        SandboxCommandResult Run(IReadOnlyList<string> args, TimeSpan timeout, SandboxConsoleMode console)
+        {
+            var result = fake.Run(args, timeout, console);
+            if (args is not ["create", ..]) return result;
+            if (throws) throw new WipException("gateway create timed out");
+            return new(74, "");
+        }
+
+        var gateway = new EgressGateway(Run, Namespace, "web", fake.Egress, new(ImageOverride: PinnedOverride));
+        var error = Assert.Throws<WipException>(() => gateway.Ensure(SandboxNet, UplinkNet));
+        Assert.Contains(throws ? "gateway create timed out" : "creating the gateway failed (exit 74)", error.Message);
+        Assert.Empty(fake.Containers);
+        Assert.Contains(fake.Mutations, call => call is ["remove", "-f", "gateway-id"]);
+    }
+
+    [Fact]
+    public void ChangedGatewaySettingsAreReportedBeforeAnExistingGatewayStarts()
+    {
+        var (fake, _) = Created();
+        var existing = fake.Containers["gateway-id"];
+        existing.State = "exited";
+        existing.Env.Remove("WIP_EGRESS_INTERVAL=300");
+        existing.Env.Add("WIP_EGRESS_INTERVAL=600");
+        fake.Calls.Clear();
+        var gateway = new EgressGateway(fake.Run, Namespace, "web", fake.Egress, new(ImageOverride: PinnedOverride));
+
+        var error = Assert.Throws<WipException>(() => gateway.Ensure(SandboxNet, UplinkNet));
+        Assert.Contains("the egress declaration changed", error.Message);
+        Assert.Contains("run sandbox destroy, then sandbox create", error.Message);
+        Assert.Empty(fake.Mutations);
+    }
+
+    [Fact]
+    public void ANewGatewayThatAlreadyExitedReportsItsCodeAndLogsWithoutWaiting()
+    {
+        var fake = new Fake(Settings()) { ExitOnStart = 17 };
+        var sleeps = new List<TimeSpan>();
+        var gateway = new EgressGateway(fake.Run, Namespace, "web", fake.Egress, new(ImageOverride: PinnedOverride, Sleep: sleeps.Add));
+
+        var error = Assert.Throws<WipException>(() => gateway.Ensure(SandboxNet, UplinkNet));
+        Assert.Contains("the gateway exited during start (exit 17): container startup failed", error.Message);
+        Assert.Empty(sleeps);
+        Assert.Empty(fake.Containers);
+    }
+
+    private sealed class PollClock : TimeProvider
+    {
+        public long Ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Ticks;
+        public void Advance(TimeSpan time) => Ticks += time.Ticks;
+    }
+
+    [Fact]
+    public void ASlowProbeAndPollCadenceShareTheStartupDeadline()
+    {
+        var fake = new Fake(Settings());
+        var clock = new PollClock();
+        var caps = new List<TimeSpan>();
+        var sleeps = new List<TimeSpan>();
+        SandboxCommandResult Run(IReadOnlyList<string> args, TimeSpan timeout, SandboxConsoleMode console)
+        {
+            if (args is not ["exec", _, "cat", EgressGateway.StatePath]) return fake.Run(args, timeout, console);
+            caps.Add(timeout);
+            clock.Ticks += Math.Min(timeout.Ticks, TimeSpan.FromSeconds(3).Ticks);
+            return new(1, "");
+        }
+        void Sleep(TimeSpan howLong)
+        {
+            sleeps.Add(howLong);
+            clock.Ticks += howLong.Ticks;
+        }
+        var gateway = new EgressGateway(Run, Namespace, "web", fake.Egress, new(ImageOverride: PinnedOverride, StartAttempts: 5, Sleep: Sleep, Clock: clock));
+
+        var error = Assert.Throws<WipException>(() => gateway.Ensure(SandboxNet, UplinkNet));
+        Assert.Contains("did not write /run/wip-egress/state within 5 seconds", error.Message);
+        Assert.Equal(new[] { TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1) }, caps);
+        Assert.Equal(new[] { TimeSpan.FromSeconds(1) }, sleeps);
+        Assert.Equal(TimeSpan.FromSeconds(5).Ticks, clock.Ticks);
     }
 
     // --- create refuses, removing what it created ----------------------------------------
@@ -456,15 +643,89 @@ public class EgressGatewayTests
     }
 
     [Fact]
-    public void SandboxCapabilitiesNotRecordedRefusesRemovesTheSandboxAndStopsTheGateway()
+    public void SandboxCapabilitiesNotRecordedRollsBackAllFreshResources()
     {
         var settings = Settings();
         var fake = new Fake(settings) { SandboxDropsNothing = true };
         var error = Assert.Throws<WipException>(() => Lifecycle(fake, settings).Sandboxes.Create("agent"));
         Assert.Contains("security.cap_drop (declared [NET_ADMIN, NET_RAW], inspected [])", error.Message);
-        Assert.False(fake.Containers.ContainsKey("sandbox-id"));
-        Assert.Equal("exited", fake.Containers["gateway-id"].State);
+        AssertNothingLeft(fake);
         Assert.DoesNotContain(fake.Calls, c => c is ["start", "sandbox-id"]);
+    }
+
+    [Fact]
+    public void ANewSandboxWithAnExtraAttachmentIsRemovedWithoutStarting()
+    {
+        var settings = Settings();
+        var fake = new Fake(settings) { SandboxExtraNetwork = true };
+        var error = Assert.Throws<WipException>(() => Lifecycle(fake, settings).Sandboxes.Create("agent"));
+        Assert.Contains("not attached to exactly the declared network", error.Message);
+        Assert.DoesNotContain(fake.Calls, call => call is ["start", "sandbox-id"]);
+        AssertNothingLeft(fake);
+    }
+
+    [Fact]
+    public void AFailedSandboxCreateCleansUpTheContainerItLeft()
+    {
+        var settings = Settings();
+        var fake = new Fake(settings);
+        SandboxCommandResult Run(IReadOnlyList<string> args, TimeSpan timeout, SandboxConsoleMode console)
+        {
+            var result = fake.Run(args, timeout, console);
+            return args.ToArray() is ["create", "--name", var name, ..] && name == Sandbox ? new(17, "") : result;
+        }
+        var networks = new NetworkLifecycle(settings, Run,
+            new EgressOptions(new EgressOverlapTests.Sources(), PinnedOverride, StartAttempts: 5, Sleep: _ => { }));
+        Assert.Equal(17, new SandboxLifecycle(settings, Run, null, networks).Create("agent"));
+        Assert.DoesNotContain(fake.Calls, call => call is ["start", "sandbox-id"]);
+        AssertNothingLeft(fake);
+    }
+
+    [Fact]
+    public void VerificationFailureStopsAnAlreadyRunningGateway()
+    {
+        var (fake, sandboxes) = Created();
+        fake.AddressMissing = true;
+        Assert.Throws<WipException>(() => sandboxes.Create("agent"));
+        Assert.Equal("exited", fake.Containers["gateway-id"].State);
+        Assert.Equal("running", fake.Containers["sandbox-id"].State);
+    }
+
+    private sealed class ReconcileVolume : IVolumeLifecycle
+    {
+        public int Result { get; set; }
+        public VolumeStatus Status(string name) => new(name, "wip-v-test", true, [], false);
+        public int Create(string name) => 0;
+        public int Destroy(string name) => 0;
+        public int Reconcile(string name) => Result;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void VolumeReconcileFailureRollsBackOnlyThisCallsResources(bool repeat)
+    {
+        var settings = Settings(security: "\n    volumes: [cache]\nvolumes:\n  - name: cache\n    mount: /cache\n    persistent: true");
+        var fake = new Fake(settings);
+        var volumes = new ReconcileVolume();
+        var sandboxes = Lifecycle(fake, settings, volumes: volumes).Sandboxes;
+        if (repeat) Assert.Equal(0, sandboxes.Create("agent"));
+        fake.Calls.Clear();
+        volumes.Result = 15;
+        Assert.Equal(15, sandboxes.Create("agent"));
+        if (repeat)
+        {
+            Assert.Empty(fake.Mutations);
+            Assert.Equal("running", fake.Containers["gateway-id"].State);
+            Assert.Equal("running", fake.Containers["sandbox-id"].State);
+        }
+        else
+        {
+            AssertNothingLeft(fake);
+            var sandboxStop = fake.Calls.FindIndex(call => call is ["stop", "sandbox-id"]);
+            var gatewayEnd = fake.Calls.FindIndex(call => call is ["stop", "gateway-id"] or ["remove", "-f", "gateway-id"]);
+            Assert.True(sandboxStop >= 0 && sandboxStop < gatewayEnd);
+        }
     }
 
     [Fact]
@@ -699,6 +960,7 @@ public class EgressGatewayTests
     [InlineData("status=open\npublic=\nupdated=1")]
     [InlineData("status=active\nupdated=1")]
     [InlineData("status=active\npublic=\n")]
+    [InlineData("status=active\npublic=\nupdated=9223372036854775808")]
     [InlineData("status=active\npublic=example.com\nupdated=1")]
     [InlineData("status=active\nstatus=blocked\npublic=\nupdated=1")]
     [InlineData("garbage\nstatus=active\npublic=\nupdated=1")]

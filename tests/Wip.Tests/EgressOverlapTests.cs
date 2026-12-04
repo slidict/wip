@@ -14,7 +14,11 @@ public class EgressOverlapTests
         Ipv4Cidr.Parse("10.231.0.0/24")!.Value, Ipv4Cidr.Parse("10.231.1.0/24")!.Value,
         [Ipv4Cidr.Parse("1.1.1.1")!.Value], [], [], 300);
 
-    private static readonly string[] Own = ["v1:test:network:web", "v1:test:uplink:web"];
+    private static readonly Dictionary<string, string> Own = new()
+    {
+        ["wip-n-web"] = "v1:test:network:web",
+        ["wip-n-uplink"] = "v1:test:uplink:web",
+    };
 
     internal sealed class Sources : ISubnetSources
     {
@@ -72,15 +76,17 @@ public class EgressOverlapTests
     {
         var sources = new Sources
         {
-            Backend = [new("wip-n-web", Own[0], Cidr("10.231.0.0/24")), new("wip-n-uplink", Own[1], Cidr("10.231.1.0/24"))],
+            Backend = [new("wip-n-web", Own["wip-n-web"], Cidr("10.231.0.0/24")), new("wip-n-uplink", Own["wip-n-uplink"], Cidr("10.231.1.0/24"))],
         };
         EgressOverlap.Check("web", Egress, Own, sources);
     }
 
-    [Fact]
-    public void AnotherOwnersLabelIsNotSkipped()
+    [Theory]
+    [InlineData("wip-n-web", "v1:other:network:web")]
+    [InlineData("another-network", "v1:test:network:web")]
+    public void ExcludingANetworkRequiresItsNameAndOwner(string name, string owner)
     {
-        var sources = new Sources { Backend = [new("wip-n-x", "v1:other:network:web", Cidr("10.231.0.0/24"))] };
+        var sources = new Sources { Backend = [new(name, owner, Cidr("10.231.0.0/24"))] };
         Assert.Throws<WipException>(() => EgressOverlap.Check("web", Egress, Own, sources));
     }
 
@@ -107,14 +113,14 @@ public class EgressOverlapTests
                 ["network", "inspect", ..] => new(0, JsonSerializer.Serialize(new object[]
                 {
                     new { Name = "bridge", IPAM = new { Config = new object[] { new { Subnet = "172.17.0.0/16", Gateway = "172.17.0.1" }, new { Subnet = "fd00::/64" } } } },
-                    new { Name = "wip-n-web", Labels = new Dictionary<string, string> { [NetworkLifecycle.OwnerLabel] = Own[0] }, IPAM = new { Config = new[] { new { Subnet = "10.231.0.0/24" } } } },
+                    new { Name = "wip-n-web", Labels = new Dictionary<string, string> { [NetworkLifecycle.OwnerLabel] = Own["wip-n-web"] }, IPAM = new { Config = new[] { new { Subnet = "10.231.0.0/24" } } } },
                 })),
                 _ => new(1, ""),
             };
         };
         var subnets = new SystemSubnetSources(backend).BackendSubnets();
         Assert.Equal(
-            [new BackendSubnet("bridge", null, Cidr("172.17.0.0/16")), new BackendSubnet("wip-n-web", Own[0], Cidr("10.231.0.0/24"))],
+            [new BackendSubnet("bridge", null, Cidr("172.17.0.0/16")), new BackendSubnet("wip-n-web", Own["wip-n-web"], Cidr("10.231.0.0/24"))],
             subnets);
         Assert.Equal(["network", "inspect", "--format", "json", "bridge", "wip-n-web"], calls[1]);
     }
