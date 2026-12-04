@@ -1,0 +1,6 @@
+# A gateway that applies its rules late, for egress-gateway.ps1. The FROM line is rewritten
+# to the ID of the image built from gateway/, so the only difference from it is the sleep:
+# for 20 seconds after a start, the gateway has no rules and holds no next-hop address,
+# which is the window the test probes from the sandbox.
+FROM egress-gateway-image-id
+ENTRYPOINT ["/bin/sh", "-c", "sleep 20 && exec /usr/local/sbin/wip-egress-gateway"]
