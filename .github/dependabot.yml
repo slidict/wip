@@ -12,3 +12,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+
+  # The base is pinned by tag and digest, and Dependabot updates both.
+  # Merging the PR rebuilds and publishes the gateway image.
+  # Pin the new digest in wip's source by hand.
+  - package-ecosystem: "docker"
+    directory: "/gateway"
+    schedule:
+      interval: "weekly"
