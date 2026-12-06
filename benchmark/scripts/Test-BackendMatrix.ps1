@@ -141,6 +141,33 @@ $row = New-MatrixRow @{ backend = 'wslc'; scenario = 'git-grep'; metric = 'git-g
 Assert-Equal (($row.PSObject.Properties.Name) -join ',') ($MatrixColumns -join ',') 'rows always have the columns in schema order'
 Assert-Equal $row.wall_ms '1234.568' 'doubles are written with the invariant culture'
 Assert-Equal $row.note 'two lines' 'newlines in a note are flattened'
+# `0 -eq ''` is true in PowerShell; a successful exit code must still be written as 0.
+Assert-Equal (New-MatrixRow @{ exit_code = 0 }).exit_code '0' 'exit code 0 is written as 0, not as an empty cell'
+Assert-Equal (New-MatrixRow @{ exit_code = [double]0 }).wall_ms '' 'an absent value stays empty'
+Assert-Equal (New-MatrixRow @{ wall_ms = [double]0; exit_code = 1 }).wall_ms '0' 'a zero time is written as 0'
+Assert-Equal (New-MatrixRow @{ exit_code = '' }).exit_code '' 'an empty string stays empty'
+$csvZero = Join-Path ([System.IO.Path]::GetTempPath()) ('wipbench-zero-' + [guid]::NewGuid().ToString('n') + '.csv')
+New-MatrixRow @{ status = 'ok'; exit_code = 0 } | Export-Csv -Path $csvZero -NoTypeInformation -Encoding utf8
+Assert-Equal (Import-Csv $csvZero).exit_code '0' 'exit code 0 survives the CSV round trip'
+Remove-Item $csvZero -Force
+
+# --- concurrent wall time --------------------------------------------------------------------
+Assert-Near (Get-SpanMs -Starts @(1000, 1200, 1100) -Ends @(5000, 4000, 6000) -UnitsPerMs 10 -Expected 3) 500 'concurrent wall time runs from the first start to the last end'
+Assert-Equal (Get-SpanMs -Starts @(1000, 1200) -Ends @(5000, 4000) -UnitsPerMs 1 -Expected 3) $null 'a call without timestamps makes the wall time unknown, not shorter'
+Assert-Equal (Get-SpanMs -Starts @() -Ends @() -UnitsPerMs 1 -Expected 2) $null 'no timestamps, no wall time'
+Assert-Near (Get-SpanMs -Starts @(1.7e18, 1.7e18 + 5e6) -Ends @(1.7e18 + 2e9, 1.7e18 + 3e9) -UnitsPerMs 1e6 -Expected 2) 3000 'nanosecond timestamps from date +%s%N keep millisecond precision'
+
+# --- container lists -------------------------------------------------------------------------
+Assert-True (Test-MatrixContainerListed -Text '[{"Name":"wip-bench-matrix","State":"running"}]' -Name 'wip-bench-matrix') 'a wslc list names the container'
+Assert-True (Test-MatrixContainerListed -Text '[{"Names":["/wip-bench-matrix"],"State":{"Status":"exited"}}]' -Name 'wip-bench-matrix') 'Names as an array, with a leading slash, and a stopped container count'
+Assert-True (Test-MatrixContainerListed -Text "{""Names"":""other""}`n{""Names"":""x,wip-bench-matrix"",""State"":""exited""}" -Name 'wip-bench-matrix') 'docker ps one-object-per-line output is read'
+Assert-True (-not (Test-MatrixContainerListed -Text '[{"Name":"wip-bench-matrix-2"},{"Name":"wip-bench"}]' -Name 'wip-bench-matrix')) 'only the exact name matches'
+Assert-True (-not (Test-MatrixContainerListed -Text '[{"Name":"wip-bench-matrix","State":"deleted"}]' -Name 'wip-bench-matrix')) 'a deleted tombstone is not a container'
+Assert-True (-not (Test-MatrixContainerListed -Text '' -Name 'wip-bench-matrix')) 'an empty list has no container'
+Assert-True (-not (Test-MatrixContainerListed -Text '[]' -Name 'wip-bench-matrix')) 'an empty JSON list has no container'
+$threw = $false
+try { Test-MatrixContainerListed -Text 'CONTAINER ID   NAME' -Name 'wip-bench-matrix' | Out-Null } catch { $threw = $true }
+Assert-True $threw 'output that is not a container list is an error, not "no container"'
 
 function New-TestRow {
     param($Backend, $Metric, $Wall, $Inner = $null, $Status = 'ok', $Note = '', $Source = 'windows', $CacheState = 'warm', $Scenario = $Metric)
@@ -189,8 +216,11 @@ try {
     $markdown = ConvertTo-MatrixMarkdown -Rows $read -Samples $samples
     Assert-True ($markdown -match '\| docker-desktop-wsl2 \| windows \| warm \| N/A \|.*Docker Desktop is not installed') 'the report shows N/A with the reason'
     Assert-True ($markdown -match '\| wslc \| windows \| warm \| 3 \| 1 \| 200\.0 \|') 'the report row has n, failed and the median'
-    Assert-True ($markdown -match '## wip CLI overhead') 'the report has the wip overhead table'
+    Assert-True ($markdown -match '## wip minus wslc') 'the report has the wip minus wslc table'
+    Assert-True ($markdown -match 'not only process start-up') 'the wip minus wslc table does not claim to be CLI start-up alone'
+    Assert-True ($markdown -notmatch 'all backends stopped') 'the baseline is not described as all backends stopped'
     Assert-True ($markdown -match '## Host CPU and memory') 'the report has the resource table'
+    Assert-True ($markdown -match 'the measured backend stopped') 'the baseline is described as the measured backend stopped'
     Assert-True ($markdown -match 'Cache: cold: backend restarted') 'the report states what cold and warm mean'
 
     # --- the entry point on a host without the backend -----------------------------------------
@@ -250,6 +280,30 @@ try {
     }
     Assert-True (@($prereq | Where-Object { $_.status -eq 'n/a' -and -not $_.detail }).Count -eq 0) 'every N/A in the prerequisite check has a reason'
     Assert-True (@($prereq | Where-Object { $_.check -like 'network*' }).Count -eq 0) '-SkipNetwork makes no registry request'
+
+    # --- concurrent-test-run: the real function, with pwsh standing in for the backend CLI -----
+    # Loaded from the harness's own AST, so the test exercises the job start-up, the release
+    # and the timing that the benchmark uses, without a backend.
+    $harnessAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Invoke-BackendMatrix.ps1'), [ref]$null, [ref]$null)
+    $concurrentAst = $harnessAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-ConcurrentRun' }, $true)
+    . ([scriptblock]::Create($concurrentAst.Extent.Text.Replace('$PSScriptRoot', "'$($PSScriptRoot.Replace("'", "''"))'")))
+    $script:concurrentResult = $null
+    function Add-CallRow { param($SourceName, $Scenario, $Metric, $CacheState, $RunNumber, $Result, $ExpectInner, $Note) $script:concurrentResult = $Result }
+    function Get-RunArguments { param([string[]]$Command) @('-NoProfile', '-NonInteractive', '-Command', "Start-Sleep -Milliseconds 300; 'WIPBENCH_INNER_MS=300'") }
+    $Concurrency = 3
+    $WindowsSourceDir = $tmp
+    $script:wslSourceAbs = $null
+    $WslDistro = 'none'
+    $cliName = (Get-Process -Id $PID).Path
+    $wslCliName = 'none'
+    $outer = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-ConcurrentRun -SourceName 'windows' -RunNumber 1
+    $outer.Stop()
+    Assert-Equal $script:concurrentResult.ExitCode 0 'concurrent calls released together all succeed'
+    Assert-True ($null -ne $script:concurrentResult.WallMs -and $script:concurrentResult.WallMs -ge 300) 'the concurrent wall time covers the calls'
+    Assert-True ($script:concurrentResult.WallMs -lt $outer.Elapsed.TotalMilliseconds) 'the concurrent wall time leaves out job start-up'
+    Assert-Equal (Get-MarkerValue -Text $script:concurrentResult.StdOut -Name 'WIPBENCH_INNER_MS') ([double]300) 'inner_ms is the slowest call''s own time'
+    Assert-Equal @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Filter 'wipbench-sync-*' -Directory -ErrorAction SilentlyContinue).Count 0 'the release directory is removed'
 } finally {
     Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

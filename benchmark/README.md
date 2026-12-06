@@ -19,7 +19,7 @@ One run of `Invoke-BackendMatrix.ps1` measures one backend:
 | `-Backend` | What runs the containers |
 |---|---|
 | `wslc` | `wslc.exe` directly |
-| `wip` | `wip.exe`, which drives wslc; compared with `wslc` this gives wip's own CLI overhead |
+| `wip` | `wip.exe`, which drives wslc; the difference from `wslc` is what wip adds for the same operation |
 | `docker-desktop-wsl2` | Docker Desktop, with its WSL 2 engine selected |
 | `docker-desktop-vmm` | Docker Desktop, with its Docker VMM engine selected |
 
@@ -33,15 +33,15 @@ The source is bind-mounted at `/work` in a toolbox container (`matrix/toolbox`: 
 | Scenario | Metric(s) | cold | warm |
 |---|---|---|---|
 | `cli-startup` | `<cli> --help` | n/a | n/a |
-| `container-lifecycle` | `container-start` (`run -d`), `container-ready` (start until the first successful `exec`), `container-remove` | backend restarted before each run | backend already running |
-| `image-build` | build of `matrix/fixture/build` (network-free) | `--no-cache` | rebuild of an unchanged context |
+| `container-lifecycle` | `container-start` (`run -d`), `container-ready` (start until the first successful `exec`, polled every 100 ms in the shell the calls are made from), `container-remove` | backend restarted before each run | backend already running |
+| `image-build` | build of `matrix/fixture/build` (network-free) | `--no-cache`; the base image is already pulled | rebuild of an unchanged context |
 | `git-grep`, `git-worktree` | `git grep`, `git worktree add` in a 5,000-file repository | backend restarted before each run | after one untimed run |
 | `small-io`, `large-io` | 2,000 × 4 KiB files written, read, deleted; one 256 MiB file written with fsync, read, deleted | as above | as above |
 | `bundle-install` | `bundle install` of `matrix/fixture/Gemfile` (pure-Ruby gems, pinned) | empty gem cache, downloads from rubygems.org | `--local` from a populated `vendor/cache`, no network |
 | `npm-install` | `npm install` of `matrix/fixture/package.json` (pinned) | empty npm cache, downloads from the registry | `--offline` from a populated cache, no network |
 | `test-run` | `node --test` over 40 generated files (1,000 tests) | backend restarted before each run | after one untimed run |
-| `concurrent-test-run` (opt-in) | `-Concurrency` test-run containers at once | n/a | after one untimed run |
-| `resources` | host CPU and memory, about once a second, in four phases: `baseline` (backend stopped), `backend_idle`, `container_idle`, `active` (a CPU and file loop in one container) | n/a | n/a |
+| `concurrent-test-run` (opt-in) | `-Concurrency` test-run calls released together once every PowerShell job has started; wall time from the first call's start to the last call's end | n/a | after one untimed run |
+| `resources` | host CPU and memory, about once a second, in four phases, each sampled only once its state is reached: `baseline` (the measured backend stopped; the harness does not stop the others), `backend_idle`, `container_idle` (after the container accepts an `exec`), `active` (a CPU and file loop in one container, from the moment the loop signals that it runs) | n/a | n/a |
 
 "Backend restarted" stops the backend's VM or session and starts it again, so the guest's page
 cache and running state start empty. The Windows host's own file cache is not dropped; the
@@ -58,7 +58,9 @@ Each timed run records two times:
 the work: create, start, mount, exit, remove. It also holds the workload's small setup inside
 the container (creating its run directory, copying the Gemfile or package.json). Cleanup after
 a run (deleting `node_modules`, a worktree) runs as a separate, untimed container. The report also subtracts the wslc median from
-the wip median for every cell both measured, which is the cost of wip's own CLI. These are
+the wip median for every cell both measured: everything wip does differently for the same
+operation (reading `wip.yml`, its checks, any extra wslc calls; for `container-lifecycle`,
+`up -d` and `down` against `run -d` and `remove -f`), not only its process start-up. These are
 medians of separate runs, not paired samples.
 
 ### Method
@@ -68,7 +70,7 @@ medians of separate runs, not paired samples.
 - Statistics are the median, p10, p90 and IQR (linear interpolation between ranks, as Excel's `PERCENTILE.INC`), min and max, over successful runs only. Failed runs are counted and kept in `runs.csv` with their error; they are not retried silently.
 - Every raw sample is kept: `runs.csv` (one row per timed run) and `samples.csv` (one row per host sample).
 - Network: package-install cold runs download from the public registries, so they include network time and vary with it; warm runs install offline. Image builds and every other workload use no network. The toolbox image and the build fixture's base image are prepared before timing starts.
-- Isolation: the harness refuses to run while the backend has containers it did not create, because the cold runs restart the backend. It creates one container at a time (`wip-bench-matrix`) and removes it after each use. It never prunes images, volumes or build caches.
+- Isolation: the harness refuses to run while the backend has containers it did not create, because the cold runs restart the backend. It creates one container at a time (`wip-bench-matrix`) and removes it after each use. A leftover one is removed before each start, before each backend stop (so before every cold run) and at the end; when it cannot be removed, the affected run fails with the reason, and a failure at the end is written to `run.log` and shown as a warning. It never prunes images, volumes or build caches.
 
 ### Running it by hand
 
@@ -208,7 +210,12 @@ A cell is N/A, with its reason in the `note` column and in the report, when:
 - Docker Desktop is not set to the engine named by `-Backend` (read from its settings file; the harness never switches the engine);
 - the source location cannot be reached: the distro does not start, the CLI is not reachable from it, or the container does not see a sentinel file written into the location through its bind mount (an empty mount would otherwise measure the wrong file system);
 - a cold image build is requested but the CLI's own `build --help` does not list `--no-cache`;
-- the fixture could not be prepared in that location.
+- the fixture could not be prepared in that location;
+- for the Docker Desktop backends from the WSL source, `docker` inside the distro does not reach the engine (the Windows source is still measured);
+- the preflight (toolbox image build, base image pull, the check for containers the harness did not create) fails: every cell of that backend, with the reason.
+
+One unavailable source location never stops the other: each is prepared and checked on its
+own, and cold runs from the Windows source do not wait for the WSL integration.
 
 Nothing is substituted for an N/A cell: another backend's or location's result never stands in
 for it.

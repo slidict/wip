@@ -45,7 +45,9 @@ $MatrixColumns = @(
 
 function ConvertTo-InvariantString {
     param($Value)
-    if ($null -eq $Value -or $Value -eq '') { return '' }
+    # A string test, not `$Value -eq ''`: PowerShell converts '' to the left side's type, so
+    # `0 -eq ''` is true and a successful exit code 0 would be written as an empty cell.
+    if ($null -eq $Value -or ($Value -is [string] -and $Value -eq '')) { return '' }
     if ($Value -is [double] -or $Value -is [single] -or $Value -is [decimal]) {
         return ([double]$Value).ToString('0.###', $script:Invariant)
     }
@@ -117,6 +119,50 @@ function Get-MarkerValue {
     $found = [regex]::Matches($Text, '(?m)^' + [regex]::Escape($Name) + '=([0-9]+(?:\.[0-9]+)?)\s*$')
     if ($found.Count -eq 0) { return $null }
     return ConvertTo-NullableDouble $found[$found.Count - 1].Groups[1].Value
+}
+
+function Get-SpanMs {
+    # Wall time of calls that ran side by side: from the earliest start to the latest end, in
+    # milliseconds. Starts and ends are timestamps on one clock (Stopwatch ticks on Windows, or
+    # nanoseconds from date +%s%N inside one distro); UnitsPerMs converts them. $null when any
+    # call did not report both, so a partial set is never reported as the whole.
+    param([double[]]$Starts, [double[]]$Ends, [double]$UnitsPerMs, [int]$Expected)
+    if (-not $Starts -or -not $Ends -or $Starts.Count -ne $Expected -or $Ends.Count -ne $Expected) { return $null }
+    $first = ($Starts | Measure-Object -Minimum).Minimum
+    $last = ($Ends | Measure-Object -Maximum).Maximum
+    if ($last -lt $first) { return $null }
+    return ($last - $first) / $UnitsPerMs
+}
+
+function Test-MatrixContainerListed {
+    # Whether a container list names the container. Reads `wslc list --all --format json` (a
+    # JSON array) and `docker ps -a --format '{{json .}}'` (one JSON object per line), with the
+    # name in Name or Names (a string, comma-separated, or an array; a leading '/' ignored).
+    # Records in the deleted state are tombstones older WSLC keeps, not containers. Throws when
+    # the text is not a container list, so "could not tell" never reads as "not there".
+    param([string]$Text, [string]$Name)
+    if (-not $Text -or -not $Text.Trim()) { return $false }
+    $trimmed = $Text.Trim()
+    $records = @()
+    try {
+        if ($trimmed.StartsWith('[')) { $records = @($trimmed | ConvertFrom-Json) }
+        else { $records = @($trimmed -split "\r?\n" | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json }) }
+    } catch { throw "the container list is not JSON: $($_.Exception.Message)" }
+    foreach ($record in $records) {
+        if ($null -eq $record) { continue }
+        $names = @()
+        if ($record.PSObject.Properties.Name -contains 'Name') { $names = @([string]$record.Name) }
+        elseif ($record.PSObject.Properties.Name -contains 'Names') {
+            $names = @($record.Names | ForEach-Object { ([string]$_) -split ',' })
+        } else { throw 'a container list record has no name' }
+        $state = ''
+        if ($record.PSObject.Properties.Name -contains 'State') {
+            $state = if ($record.State -is [string]) { $record.State } elseif ($record.State.Status) { [string]$record.State.Status } else { '' }
+        }
+        if ($state -eq 'deleted') { continue }
+        if (@($names | ForEach-Object { $_.Trim().TrimStart('/') }) -contains $Name) { return $true }
+    }
+    return $false
 }
 
 function ConvertFrom-KeyValueText {
@@ -261,8 +307,8 @@ function Format-Ms {
 }
 
 $MatrixCacheMeaning = [ordered]@{
-    'container-lifecycle' = 'cold: backend restarted before each run; warm: backend already running'
-    'image-build'         = 'cold: build cache bypassed (--no-cache); warm: rebuild of an unchanged context'
+    'container-lifecycle' = 'cold: backend restarted before each run; warm: backend already running. container-ready runs from the start command until the first successful exec, polled every 100 ms, in the shell the calls were made from'
+    'image-build'         = 'cold: build cache bypassed (--no-cache), base image already pulled; warm: rebuild of an unchanged context'
     'git-grep'            = 'cold: backend restarted before each run (guest page cache empty; host file cache not dropped); warm: after one untimed run'
     'git-worktree'        = 'as git-grep'
     'small-io'            = 'as git-grep'
@@ -270,7 +316,7 @@ $MatrixCacheMeaning = [ordered]@{
     'test-run'            = 'as git-grep'
     'bundle-install'      = 'cold: empty gem cache, downloads from rubygems.org; warm: --local from a populated vendor/cache, no network'
     'npm-install'         = 'cold: empty npm cache, downloads from the registry; warm: --offline from a populated cache, no network'
-    'concurrent-test-run' = 'warm only: N test-run containers at once, after one untimed run'
+    'concurrent-test-run' = 'warm only: N test-run containers released together after one untimed run; wall time from the first call starting to the last call ending, without PowerShell job start-up'
 }
 
 function ConvertTo-MatrixMarkdown {
@@ -324,7 +370,9 @@ function ConvertTo-MatrixMarkdown {
     }
     $overhead = @(Get-WipOverhead $summary)
     if ($overhead.Count -gt 0) {
-        $lines.Add('## wip CLI overhead (wip median - wslc median)')
+        $lines.Add('## wip minus wslc (wip median - wslc median)')
+        $lines.Add('')
+        $lines.Add('A difference of medians from separate runs, not paired samples. It is everything wip does differently for the same operation (reading wip.yml, its checks, any extra wslc calls, and for container-lifecycle `up -d` and `down` against `run -d` and `remove -f`), not only process start-up.')
         $lines.Add('')
         $lines.Add('| metric | source | cache | wip | wslc | difference |')
         $lines.Add('|---|---|---|---|---|---|')
@@ -337,7 +385,7 @@ function ConvertTo-MatrixMarkdown {
     if ($resources.Count -gt 0) {
         $lines.Add('## Host CPU and memory')
         $lines.Add('')
-        $lines.Add('Host-wide values sampled about once a second. The change against the baseline (all backends stopped) includes everything else the host did meanwhile. Process and VM working sets are separate columns and must not be added together.')
+        $lines.Add('Host-wide values sampled about once a second. The change against the baseline (the measured backend stopped; the other backends are not stopped by the harness) includes everything else the host did meanwhile. Process and VM working sets are separate columns and must not be added together.')
         $lines.Add('')
         $lines.Add('| backend | phase | samples | CPU % | CPU % vs baseline | memory used MB | MB vs baseline | backend processes WS MB | VM WS MB |')
         $lines.Add('|---|---|---|---|---|---|---|---|---|')

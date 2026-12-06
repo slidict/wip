@@ -155,11 +155,15 @@ function Get-DockerDesktopSettingsJson {
     return $null
 }
 
+$script:CliPaths = @{}
 function Get-CliPath {
+    # Looked up once per run, so a timed call or a ready probe never includes the PATH search.
     param([string]$Name)
-    $command = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($command) { return $command.Source }
-    return $null
+    if (-not $script:CliPaths.ContainsKey($Name)) {
+        $command = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $script:CliPaths[$Name] = $(if ($command) { $command.Source } else { $null })
+    }
+    return $script:CliPaths[$Name]
 }
 
 function Get-BackendAvailability {
@@ -253,27 +257,53 @@ function Get-BuildArguments {
 }
 
 function Remove-MatrixContainer {
-    # Best effort, before each start and after the run: a leftover container from a failed
-    # run must not answer for the next one.
-    param([string]$SourceName = 'windows')
-    try { Invoke-BackendCall -SourceName $SourceName -Arguments (Get-LifecycleArguments 'remove') | Out-Null } catch { }
+    # Removes this harness's container if it exists, and does nothing when it does not, so it
+    # can run before every start, before every backend stop and at the end. It uses the
+    # engine's own CLI on Windows (wip drives wslc, so a wip container is a wslc container),
+    # which works whichever source locations are selected or ready. A leftover container would
+    # otherwise make the next start fail on its name, and Docker Desktop's stop refuses while a
+    # container it does not own is running. Throws with the reason when the container is still
+    # there afterwards or the list cannot be read; it never swallows a failure.
+    param([string]$Why)
+    $engine = if ($isDocker) { Get-CliPath 'docker' } else { Get-CliPath 'wslc' }
+    if (-not $engine) { throw "cannot check for a leftover $containerName container ($Why): the engine CLI was not found" }
+    # A stopped Docker Desktop runs no container, and the next start goes through this check again.
+    if ($isDocker -and -not (Test-DockerReady)) { return }
+    $listArgs = if ($isDocker) { @('ps', '-a', '--filter', "name=$containerName", '--format', '{{json .}}') } else { @('list', '--all', '--format', 'json') }
+    $list = Invoke-TimedProcess -FilePath $engine -ArgumentList $listArgs
+    if ($list.ExitCode -ne 0) { throw "cannot check for a leftover $containerName container ($Why): the container list exited $($list.ExitCode): $(Get-Tail $list.StdErr)" }
+    if (-not (Test-MatrixContainerListed -Text $list.StdOut -Name $containerName)) { return }
+    $removeArgs = if ($isDocker) { @('rm', '-f', $containerName) } else { @('remove', '-f', $containerName) }
+    $removed = Invoke-TimedProcess -FilePath $engine -ArgumentList $removeArgs
+    $again = Invoke-TimedProcess -FilePath $engine -ArgumentList $listArgs
+    if ($again.ExitCode -ne 0 -or (Test-MatrixContainerListed -Text $again.StdOut -Name $containerName)) {
+        throw "could not remove the leftover $containerName container ($Why): remove exited $($removed.ExitCode): $(Get-Tail ($removed.StdErr + ' ' + $removed.StdOut)). Remove it by hand and run again"
+    }
+    Write-Log "removed a leftover $containerName container ($Why)"
 }
 
 # --- backend infrastructure ------------------------------------------------------------------
 
 function Start-BackendInfra {
+    # -ForWsl waits until docker inside the distro reaches the engine too. Only runs from the
+    # WSL source need that, so a broken WSL integration never holds up the Windows source.
+    param([switch]$ForWsl)
     if ($isDocker) {
         $result = Start-DockerDesktopInfra
-        if ($result.Ready -and $Source -contains 'wsl' -and -not $script:wslUnavailable) {
+        if ($result.Ready -and $ForWsl) {
             $wsl = Wait-WslDockerReady -Distro $WslDistro
-            return [pscustomobject]@{ Ready = $wsl.Ready; ElapsedMs = $result.ElapsedMs + $wsl.ElapsedMs }
+            return [pscustomobject]@{ Ready = $wsl.Ready; ElapsedMs = $result.ElapsedMs + $wsl.ElapsedMs; Why = $(if (-not $wsl.Ready) { "docker inside $WslDistro did not reach the engine" }) }
         }
-        return $result
+        return [pscustomobject]@{ Ready = $result.Ready; ElapsedMs = $result.ElapsedMs; Why = $(if (-not $result.Ready) { 'Docker Desktop did not become ready' }) }
     }
-    return Start-WslcInfra
+    $result = Start-WslcInfra
+    return [pscustomobject]@{ Ready = $result.Ready; ElapsedMs = $result.ElapsedMs; Why = $(if (-not $result.Ready) { 'WSLC did not become ready' }) }
 }
 
 function Stop-BackendInfra {
+    # Our own container goes first: Docker Desktop's stop refuses while a container it did not
+    # create is running, and a leftover wip-bench-matrix is not one it recognises.
+    Remove-MatrixContainer -Why 'before stopping the backend'
     if ($isDocker) { return Stop-DockerDesktopInfra }
     return Stop-WslcInfra
 }
@@ -287,10 +317,11 @@ function Test-BackendRunning {
 function Restart-BackendInfra {
     # The cold-run reset: the backend's VM or session is stopped and started again, so its guest
     # page cache and running state start empty. Returns the start time, or throws.
+    param([string]$SourceName)
     $stopped = Stop-BackendInfra
     if (-not $stopped.Stopped) { throw 'the backend did not stop within its timeout' }
-    $started = Start-BackendInfra
-    if (-not $started.Ready) { throw 'the backend did not become ready after the restart' }
+    $started = Start-BackendInfra -ForWsl:($SourceName -eq 'wsl')
+    if (-not $started.Ready) { throw "the backend did not become ready after the restart: $($started.Why)" }
     return $started.ElapsedMs
 }
 
@@ -428,7 +459,7 @@ function Invoke-Preflight {
     if ($isDocker) {
         if (-not (Test-DockerReady)) {
             $infra = Start-BackendInfra
-            if (-not $infra.Ready) { throw 'Docker Desktop did not become ready for the preflight.' }
+            if (-not $infra.Ready) { throw "Docker Desktop did not become ready for the preflight: $($infra.Why)" }
         }
         Assert-LocalDockerContext
         Assert-NoForeignDockerContainers -OwnedContainerName $containerName
@@ -457,11 +488,13 @@ function Initialize-Source {
     param([string]$SourceName)
     $token = [guid]::NewGuid().ToString('n')
     if ($SourceName -eq 'windows') {
-        New-Item -ItemType Directory -Path $WindowsSourceDir -Force | Out-Null
-        Remove-Item -Path (Join-Path $WindowsSourceDir 'fixture') -Recurse -Force -ErrorAction SilentlyContinue
-        Copy-Item -Path (Join-Path $matrixDir 'fixture') -Destination (Join-Path $WindowsSourceDir 'fixture') -Recurse
-        Copy-Item -Path (Join-Path $matrixDir 'wip.yml') -Destination (Join-Path $WindowsSourceDir 'wip.yml') -Force
-        Set-Content -Path (Join-Path $WindowsSourceDir '.wipbench-sentinel') -Value $token -NoNewline -Encoding ascii
+        try {
+            New-Item -ItemType Directory -Path $WindowsSourceDir -Force -ErrorAction Stop | Out-Null
+            Remove-Item -Path (Join-Path $WindowsSourceDir 'fixture') -Recurse -Force -ErrorAction SilentlyContinue
+            Copy-Item -Path (Join-Path $matrixDir 'fixture') -Destination (Join-Path $WindowsSourceDir 'fixture') -Recurse -ErrorAction Stop
+            Copy-Item -Path (Join-Path $matrixDir 'wip.yml') -Destination (Join-Path $WindowsSourceDir 'wip.yml') -Force -ErrorAction Stop
+            Set-Content -Path (Join-Path $WindowsSourceDir '.wipbench-sentinel') -Value $token -NoNewline -Encoding ascii -ErrorAction Stop
+        } catch { return "could not copy the fixture into the Windows source location: $($_.Exception.Message)" }
     } else {
         if ($script:wslUnavailable) { return $script:wslUnavailable }
         $dir = ConvertTo-BashSingleQuoted $script:wslSourceAbs
@@ -475,6 +508,7 @@ function Initialize-Source {
         } else {
             $probe = Invoke-TimedWsl -Distro $WslDistro -BashCommand 'command -v docker'
             if ($probe.ExitCode -ne 0) { return "docker is not available inside $WslDistro (Docker Desktop's WSL integration is off for this distro)" }
+            if (-not (Wait-WslDockerReady -Distro $WslDistro).Ready) { return "docker inside $WslDistro does not reach Docker Desktop's engine (check the WSL integration for this distro)" }
         }
     }
     $seen = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-RunArguments @('cat', '/work/.wipbench-sentinel'))
@@ -511,63 +545,122 @@ function Add-CallRow {
 }
 
 function Invoke-LifecycleRun {
+    # container-ready runs from the start command until the first successful exec, polled every
+    # 100 ms, in the shell the calls are made from: PowerShell for the Windows source, and one
+    # bash loop inside the distro for the WSL source, so the WSL launcher's start-up is not
+    # counted once per probe.
     param([string]$SourceName, [string]$CacheState, [int]$RunNumber, $InfraStartMs, [bool]$Record = $true)
-    Remove-MatrixContainer -SourceName $SourceName
-    $clock = [System.Diagnostics.Stopwatch]::StartNew()
-    $start = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-LifecycleArguments 'start')
+    Remove-MatrixContainer -Why 'before container-lifecycle'
     $ready = $null
-    if ($start.ExitCode -eq 0) {
-        while ($clock.Elapsed.TotalSeconds -lt $ReadyTimeoutSec) {
-            $probe = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-LifecycleArguments 'ready')
-            if ($probe.ExitCode -eq 0) { $ready = $clock.Elapsed.TotalMilliseconds; break }
-            Start-Sleep -Milliseconds 100
+    if ($SourceName -eq 'windows') {
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $start = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-LifecycleArguments 'start')
+        if ($start.ExitCode -eq 0) {
+            while ($clock.Elapsed.TotalSeconds -lt $ReadyTimeoutSec) {
+                $probe = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-LifecycleArguments 'ready')
+                if ($probe.ExitCode -eq 0) { $ready = $clock.Elapsed.TotalMilliseconds; break }
+                Start-Sleep -Milliseconds 100
+            }
         }
+        $clock.Stop()
+    } else {
+        $dir = $script:wslSourceAbs
+        $startArgs = @(Get-LifecycleArguments 'start' | ForEach-Object { ConvertTo-BashSingleQuoted ($_.Replace('{{SRC}}', $dir)) }) -join ' '
+        $readyArgs = @(Get-LifecycleArguments 'ready' | ForEach-Object { ConvertTo-BashSingleQuoted ($_.Replace('{{SRC}}', $dir)) }) -join ' '
+        $timeoutNs = [int64]($ReadyTimeoutSec * 1e9)
+        $bash = "cd $(ConvertTo-BashSingleQuoted $dir) && s=`$(date +%s%N); $wslCliName $startArgs; rc=`$?; e=`$(date +%s%N); echo; echo WIPBENCH_ORIGIN_NS=`$((e-s)); " +
+            "if [ `$rc -eq 0 ]; then while :; do if $wslCliName $readyArgs >/dev/null 2>&1; then r=`$(date +%s%N); echo WIPBENCH_READY_NS=`$((r-s)); break; fi; " +
+            "[ `$((`$(date +%s%N)-s)) -ge $timeoutNs ] && break; sleep 0.1; done; fi; exit `$rc"
+        $r = Invoke-TimedWsl -Distro $WslDistro -BashCommand $bash
+        $originNs = Get-MarkerValue -Text $r.StdOut -Name 'WIPBENCH_ORIGIN_NS'
+        $readyNs = Get-MarkerValue -Text $r.StdOut -Name 'WIPBENCH_READY_NS'
+        $start = [pscustomobject]@{ ExitCode = $r.ExitCode; WallMs = $(if ($null -ne $originNs) { $originNs / 1e6 } else { $null }); OriginLaunchMs = $r.ElapsedMs; StdOut = $r.StdOut; StdErr = $r.StdErr }
+        if ($null -ne $readyNs) { $ready = $readyNs / 1e6 }
     }
-    $clock.Stop()
     $remove = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-LifecycleArguments 'remove')
     if (-not $Record) { return }
     Add-CallRow -SourceName $SourceName -Scenario 'container-lifecycle' -Metric 'container-start' -CacheState $CacheState -RunNumber $RunNumber -Result $start -ExpectInner $false -InfraStartMs $InfraStartMs
     $readyResult = [pscustomobject]@{ ExitCode = $(if ($null -ne $ready) { 0 } else { 1 }); WallMs = $ready; OriginLaunchMs = $null; StdOut = ''; StdErr = $(if ($null -eq $ready) { "not ready within $ReadyTimeoutSec s" } else { '' }) }
-    Add-CallRow -SourceName $SourceName -Scenario 'container-lifecycle' -Metric 'container-ready' -CacheState $CacheState -RunNumber $RunNumber -Result $readyResult -ExpectInner $false -InfraStartMs $InfraStartMs -Note 'start command until the first successful exec, timed on the host'
+    Add-CallRow -SourceName $SourceName -Scenario 'container-lifecycle' -Metric 'container-ready' -CacheState $CacheState -RunNumber $RunNumber -Result $readyResult -ExpectInner $false -InfraStartMs $InfraStartMs -Note 'start command until the first successful exec, polled every 100 ms'
     Add-CallRow -SourceName $SourceName -Scenario 'container-lifecycle' -Metric 'container-remove' -CacheState $CacheState -RunNumber $RunNumber -Result $remove -ExpectInner $false -InfraStartMs $InfraStartMs
 }
 
 function Invoke-ConcurrentRun {
-    # $Concurrency test-run containers started together; the wall time is until the last exits,
-    # timed on the host. inner_ms is the slowest container's own test time.
+    # $Concurrency test-run calls released together. Each job does its PowerShell start-up
+    # first, signals that it is ready, and waits for the release; each call is then timed by
+    # itself (Stopwatch timestamps on Windows, which share one system-wide counter, or
+    # date +%s%N inside the distro), and the wall time runs from the first call's start to the
+    # last call's end. Job start-up is never inside it. inner_ms is the slowest container's own
+    # test time.
     param([string]$SourceName, [int]$RunNumber, [bool]$Record = $true)
+    $sync = Join-Path ([System.IO.Path]::GetTempPath()) ('wipbench-sync-' + [guid]::NewGuid().ToString('n'))
+    New-Item -ItemType Directory -Path $sync | Out-Null
+    $releaseTimeoutSec = 300
     $jobs = @()
-    for ($i = 0; $i -lt $Concurrency; $i++) {
-        $jobs += Start-Job -ScriptBlock {
-            param($root, $sourceName, $arguments, $backend, $windowsDir, $wslDir, $distro, $cli, $wslCli)
-            . (Join-Path $root 'common.ps1')
-            if ($sourceName -eq 'windows') {
-                $resolved = @($arguments | ForEach-Object { $_.Replace('{{SRC}}', $windowsDir) })
-                $path = (Get-Command $cli -CommandType Application | Select-Object -First 1).Source
-                $r = Invoke-TimedProcess -FilePath $path -ArgumentList $resolved -WorkingDirectory $windowsDir
-            } else {
-                $quoted = @($arguments | ForEach-Object { ConvertTo-BashSingleQuoted ($_.Replace('{{SRC}}', $wslDir)) })
-                $r = Invoke-TimedWsl -Distro $distro -BashCommand "cd $(ConvertTo-BashSingleQuoted $wslDir) && $wslCli $($quoted -join ' ')"
-            }
-            [pscustomobject]@{ ExitCode = $r.ExitCode; StdOut = $r.StdOut; StdErr = $r.StdErr }
-        } -ArgumentList $PSScriptRoot, $SourceName, (Get-RunArguments @('node', '/opt/wipbench/inner.mjs', 'test-run')), $Backend, $WindowsSourceDir, $script:wslSourceAbs, $WslDistro, $cliName, $wslCliName
+    try {
+        for ($i = 0; $i -lt $Concurrency; $i++) {
+            $jobs += Start-Job -ScriptBlock {
+                param($root, $sync, $index, $sourceName, $arguments, $windowsDir, $wslDir, $distro, $cli, $wslCli, $timeoutSec)
+                . (Join-Path $root 'common.ps1')
+                if ($sourceName -eq 'windows') {
+                    $resolved = @($arguments | ForEach-Object { $_.Replace('{{SRC}}', $windowsDir) })
+                    $path = (Get-Command $cli -CommandType Application | Select-Object -First 1).Source
+                } else {
+                    $quoted = @($arguments | ForEach-Object { ConvertTo-BashSingleQuoted ($_.Replace('{{SRC}}', $wslDir)) })
+                    $bash = "cd $(ConvertTo-BashSingleQuoted $wslDir) && s=`$(date +%s%N); $wslCli $($quoted -join ' '); rc=`$?; e=`$(date +%s%N); echo; echo WIPBENCH_START_NS=`$s; echo WIPBENCH_END_NS=`$e; exit `$rc"
+                }
+                New-Item -ItemType File -Path (Join-Path $sync "ready-$index") | Out-Null
+                $wait = [System.Diagnostics.Stopwatch]::StartNew()
+                while (-not (Test-Path (Join-Path $sync 'go'))) {
+                    if ($wait.Elapsed.TotalSeconds -gt $timeoutSec) { return [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = 'never released'; Start = $null; End = $null } }
+                    Start-Sleep -Milliseconds 5
+                }
+                if ($sourceName -eq 'windows') {
+                    $t0 = [System.Diagnostics.Stopwatch]::GetTimestamp()
+                    $r = Invoke-TimedProcess -FilePath $path -ArgumentList $resolved -WorkingDirectory $windowsDir
+                    $t1 = [System.Diagnostics.Stopwatch]::GetTimestamp()
+                    return [pscustomobject]@{ ExitCode = $r.ExitCode; StdOut = $r.StdOut; StdErr = $r.StdErr; Start = [double]$t0; End = [double]$t1 }
+                }
+                $r = Invoke-TimedWsl -Distro $distro -BashCommand $bash
+                [pscustomobject]@{ ExitCode = $r.ExitCode; StdOut = $r.StdOut; StdErr = $r.StdErr; Start = $null; End = $null }
+            } -ArgumentList $PSScriptRoot, $sync, $i, $SourceName, (Get-RunArguments @('node', '/opt/wipbench/inner.mjs', 'test-run')), $WindowsSourceDir, $script:wslSourceAbs, $WslDistro, $cliName, $wslCliName, $releaseTimeoutSec
+        }
+        $readyClock = [System.Diagnostics.Stopwatch]::StartNew()
+        $readyCount = 0
+        while ($readyClock.Elapsed.TotalSeconds -lt $releaseTimeoutSec) {
+            $readyCount = @(Get-ChildItem -Path $sync -Filter 'ready-*').Count
+            if ($readyCount -ge $Concurrency -or @($jobs | Where-Object { $_.State -in @('Completed', 'Failed', 'Stopped') }).Count -gt 0) { break }
+            Start-Sleep -Milliseconds 20
+        }
+        # Released even when not every job is ready, so none is left waiting; such a run is failed.
+        New-Item -ItemType File -Path (Join-Path $sync 'go') | Out-Null
+        $results = @($jobs | Wait-Job | Receive-Job)
+    } finally {
+        $jobs | Remove-Job -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $sync -Recurse -Force -ErrorAction SilentlyContinue
     }
-    # Jobs start in their own processes; the clock starts once all are launched and runs until
-    # the last one has finished, so job start-up itself is not counted.
-    $clock = [System.Diagnostics.Stopwatch]::StartNew()
-    $results = @($jobs | Wait-Job | Receive-Job)
-    $clock.Stop()
-    $jobs | Remove-Job -Force
     if (-not $Record) { return }
+    if ($SourceName -eq 'windows') {
+        $starts = @($results | ForEach-Object { $_.Start } | Where-Object { $null -ne $_ })
+        $ends = @($results | ForEach-Object { $_.End } | Where-Object { $null -ne $_ })
+        $unitsPerMs = [System.Diagnostics.Stopwatch]::Frequency / 1000.0
+    } else {
+        $starts = @($results | ForEach-Object { Get-MarkerValue -Text $_.StdOut -Name 'WIPBENCH_START_NS' } | Where-Object { $null -ne $_ })
+        $ends = @($results | ForEach-Object { Get-MarkerValue -Text $_.StdOut -Name 'WIPBENCH_END_NS' } | Where-Object { $null -ne $_ })
+        $unitsPerMs = 1e6
+    }
+    $wall = Get-SpanMs -Starts $starts -Ends $ends -UnitsPerMs $unitsPerMs -Expected $Concurrency
     $failed = @($results | Where-Object { $_.ExitCode -ne 0 })
     $inners = @($results | ForEach-Object { Get-MarkerValue -Text $_.StdOut -Name 'WIPBENCH_INNER_MS' } | Where-Object { $null -ne $_ })
     $slowest = if ($inners.Count -eq $Concurrency) { ($inners | Measure-Object -Maximum).Maximum } else { $null }
+    $stderr = (($failed | ForEach-Object { $_.StdErr }) -join ' ')
+    if ($readyCount -lt $Concurrency) { $stderr = "only $readyCount of $Concurrency jobs were ready to be released together. $stderr" }
     $combined = [pscustomobject]@{
-        ExitCode = $(if ($failed.Count -eq 0) { 0 } else { $failed[0].ExitCode }); WallMs = $clock.Elapsed.TotalMilliseconds; OriginLaunchMs = $null
+        ExitCode = $(if ($readyCount -lt $Concurrency) { -1 } elseif ($failed.Count -eq 0) { 0 } else { $failed[0].ExitCode }); WallMs = $wall; OriginLaunchMs = $null
         StdOut = $(if ($null -ne $slowest) { "WIPBENCH_INNER_MS=$($slowest.ToString([System.Globalization.CultureInfo]::InvariantCulture))" } else { '' })
-        StdErr = (($failed | ForEach-Object { $_.StdErr }) -join ' ')
+        StdErr = $stderr
     }
-    Add-CallRow -SourceName $SourceName -Scenario 'concurrent-test-run' -Metric 'concurrent-test-run' -CacheState 'warm' -RunNumber $RunNumber -Result $combined -ExpectInner $true -Note "$Concurrency containers, timed on the host"
+    Add-CallRow -SourceName $SourceName -Scenario 'concurrent-test-run' -Metric 'concurrent-test-run' -CacheState 'warm' -RunNumber $RunNumber -Result $combined -ExpectInner $true -Note "$Concurrency calls released together; first start to last end"
 }
 
 function Invoke-ScenarioRun {
@@ -575,7 +668,7 @@ function Invoke-ScenarioRun {
     $infraMs = $null
     $restartsBackend = $CacheState -eq 'cold' -and $Scenario -notin @('image-build', 'bundle-install', 'npm-install')
     if ($restartsBackend) {
-        try { $infraMs = Restart-BackendInfra }
+        try { $infraMs = Restart-BackendInfra -SourceName $SourceName }
         catch {
             if ($Record) {
                 foreach ($metric in (Get-ScenarioMetrics $Scenario)) {
@@ -621,7 +714,21 @@ function Get-ColdBuildUnsupportedReason {
 
 # --- resources -------------------------------------------------------------------------------
 
+function Wait-ContainerReady {
+    # Until an exec in the harness's container succeeds, from the Windows source; throws after
+    # -ReadyTimeoutSec.
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt $ReadyTimeoutSec) {
+        if ((Invoke-BackendCall -SourceName 'windows' -Arguments (Get-LifecycleArguments 'ready')).ExitCode -eq 0) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "the idle container did not accept an exec within $ReadyTimeoutSec s"
+}
+
 function Invoke-ResourceRound {
+    # Each phase is sampled only once its state is reached: the backend stopped, the backend
+    # ready, the container accepting an exec, and the workload's load loop running (it writes a
+    # signal file through the mount when the loop starts). Start-up never falls inside a phase.
     param([int]$Round)
     $pattern = if ($isDocker) { 'Docker Desktop|com\.docker' } else { 'wslservice|wslcsession|wslrelay|wslhost' }
     $sample = {
@@ -634,25 +741,43 @@ function Invoke-ResourceRound {
     if (-not $stopped.Stopped) { throw 'the backend did not stop for the baseline phase' }
     & $sample 'baseline'
     $started = Start-BackendInfra
-    if (-not $started.Ready) { throw 'the backend did not start for the backend_idle phase' }
+    if (-not $started.Ready) { throw "the backend did not start for the backend_idle phase: $($started.Why)" }
     & $sample 'backend_idle'
-    Remove-MatrixContainer
+    Remove-MatrixContainer -Why 'before container_idle'
     $start = Invoke-BackendCall -SourceName 'windows' -Arguments (Get-LifecycleArguments 'start')
     if ($start.ExitCode -ne 0) { throw "the idle container did not start: $(Get-Tail $start.StdErr)" }
+    Wait-ContainerReady
     & $sample 'container_idle'
-    Remove-MatrixContainer
-    # The active phase: one container running inner.mjs's CPU and file loop while sampling.
-    $activeSec = [math]::Ceiling($ResourceSampleSec)
+    Remove-MatrixContainer -Why 'after container_idle'
+    # The active phase: one container running inner.mjs's CPU and file loop. The loop runs
+    # longer than the sampling, which starts only when the loop has signalled that it runs.
+    $signal = '.wipbench-active-' + [guid]::NewGuid().ToString('n')
+    $signalPath = Join-Path $WindowsSourceDir $signal
+    $activeSec = [math]::Ceiling($ResourceSampleSec) + 15
     $job = Start-Job -ScriptBlock {
         param($root, $arguments, $windowsDir, $cli)
         . (Join-Path $root 'common.ps1')
         $path = (Get-Command $cli -CommandType Application | Select-Object -First 1).Source
         Invoke-TimedProcess -FilePath $path -ArgumentList @($arguments | ForEach-Object { $_.Replace('{{SRC}}', $windowsDir) }) -WorkingDirectory $windowsDir
-    } -ArgumentList $PSScriptRoot, (Get-RunArguments @('node', '/opt/wipbench/inner.mjs', 'active', "$activeSec")), $WindowsSourceDir, $cliName
-    & $sample 'active'
-    $active = $job | Wait-Job | Receive-Job
-    $job | Remove-Job -Force
-    if ($active.ExitCode -ne 0) { throw "the active workload failed: $(Get-Tail $active.StdErr)" }
+    } -ArgumentList $PSScriptRoot, (Get-RunArguments @('node', '/opt/wipbench/inner.mjs', 'active', "$activeSec", $signal)), $WindowsSourceDir, $cliName
+    try {
+        $waitClock = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-Path $signalPath)) {
+            if ($job.State -in @('Completed', 'Failed', 'Stopped')) { break }
+            if ($waitClock.Elapsed.TotalSeconds -gt ($ReadyTimeoutSec + 120)) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if (-not (Test-Path $signalPath)) {
+            $early = $job | Wait-Job -Timeout ($activeSec + 60) | Receive-Job
+            throw "the active workload did not signal that its load started: $(Get-Tail ($early.StdErr + ' ' + $early.StdOut))"
+        }
+        & $sample 'active'
+        $active = $job | Wait-Job | Receive-Job
+        if ($active.ExitCode -ne 0) { throw "the active workload failed: $(Get-Tail $active.StdErr)" }
+    } finally {
+        $job | Remove-Job -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $signalPath -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # --- main ------------------------------------------------------------------------------------
@@ -683,7 +808,15 @@ try {
     }
 
     $backendWasRunning = Test-BackendRunning
-    Invoke-Preflight
+    try { Invoke-Preflight }
+    catch {
+        $preflightFailure = "preflight failed: $($_.Exception.Message)"
+        Write-Log "$preflightFailure. Recording N/A, measuring nothing."
+        foreach ($scenario in $Scenarios) { foreach ($sourceName in $Source) { Add-NaRows -Scenario $scenario -SourceName $sourceName -Reason $preflightFailure } }
+        New-MatrixEnvironment
+        $exitedCleanly = $true
+        return
+    }
     New-MatrixEnvironment -Images (Get-ImageFacts)
     Write-Log "environment.json written to $environmentPath"
 
@@ -737,9 +870,16 @@ try {
     $exitedCleanly = $true
 } finally {
     if (-not $reason) {
-        Remove-MatrixContainer
+        # Reported, never swallowed: a container left behind affects the next run.
+        try { Remove-MatrixContainer -Why 'end of run' }
+        catch { Write-Log "CLEANUP FAILED: $($_.Exception.Message)"; Write-Warning "cleanup failed: $($_.Exception.Message)" }
         # Leave the backend as it was found: stopped if it was stopped before the run.
-        if (-not $backendWasRunning) { try { Stop-BackendInfra | Out-Null } catch { Write-Log "cleanup: stopping the backend: $($_.Exception.Message)" } }
+        if (-not $backendWasRunning) {
+            try {
+                $stopped = Stop-BackendInfra
+                if (-not $stopped.Stopped) { throw 'the backend did not stop within its timeout' }
+            } catch { Write-Log "CLEANUP FAILED: stopping the backend: $($_.Exception.Message)"; Write-Warning "cleanup failed: stopping the backend: $($_.Exception.Message)" }
+        }
     }
     if (Test-Path $runsCsv) {
         $rows = @(Import-Csv $runsCsv)

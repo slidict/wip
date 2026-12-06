@@ -18,7 +18,9 @@
 //   bundle-install <id> cold|warm Gemfile install; warm installs offline from vendor/cache
 //   npm-install <id> cold|warm    package.json install; warm installs offline from a populated cache
 //   test-run                      node --test over /work/tests
-//   active <seconds>              CPU and I/O load for resource sampling
+//   active <seconds> [signal]     CPU and I/O load for resource sampling; writes /work/<signal>
+//                                 when the load starts, so the host samples only the load and not
+//                                 the container's start-up
 //   cleanup <runId>               remove a run's directory and worktree; the harness calls it as a
 //                                 separate, untimed container, so deleting node_modules or a
 //                                 worktree is not counted as CLI overhead
@@ -160,11 +162,15 @@ function npmInstall(dir, cache) {
   timed(() => run('npm', args, { cwd: dir }));
 }
 
-function active(seconds) {
+function active(seconds, signal) {
   const dir = runDir(`active-${process.pid}`);
   const end = Date.now() + seconds * 1000;
   const data = Buffer.alloc(SMALL_FILE_BYTES, 5);
   let i = 0;
+  if (signal) {
+    if (!/^[A-Za-z0-9._-]+$/.test(signal)) throw new Error(`invalid signal file name: ${signal}`);
+    fs.writeFileSync(path.join(WORK, signal), `${Date.now()}`);
+  }
   while (Date.now() < end) {
     const h = createHash('sha256');
     for (let k = 0; k < 2000; k++) h.update(data);
@@ -192,7 +198,7 @@ switch (workload) {
   case 'npm-install': npmInstall(runDir(runId), cache); break;
   // A glob, not the directory: node --test reads its operands as glob patterns.
   case 'test-run': timed(() => run('node', ['--test', '--test-reporter=dot', `${TESTS}/*.test.mjs`], { stdio: ['ignore', 'ignore', 'inherit'] })); break;
-  case 'active': active(Number(runId ?? 30)); break;
+  case 'active': active(Number(runId ?? 30), cache); break;
   case 'cleanup': {
     const dir = runDir(runId);
     fs.rmSync(dir, { recursive: true, force: true });

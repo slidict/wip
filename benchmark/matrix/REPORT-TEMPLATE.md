@@ -81,8 +81,9 @@ Paste `report.md` from `New-MatrixReport.ps1` here.
 ## Findings
 
 One bullet per finding: the measured difference, the cells it comes from, its spread, and
-whether the spread of the two cells overlaps. Separate the CLI's share (`overhead_ms`, and wip
-minus wslc) from the backend's (`inner_ms`).
+whether the spread of the two cells overlaps. Separate the CLI and container lifecycle's share
+(`overhead_ms`) from the workload's (`inner_ms`). wip minus wslc is everything wip does
+differently for the same operation, not only its process start-up.
 
 ## Limitations
 
@@ -91,8 +92,9 @@ At least:
 - One host; results may not transfer to other hardware or settings.
 - Cold runs restart the backend, but the Windows host's file cache is not dropped.
 - Package installs cold include network time from public registries.
-- The wip overhead is a difference of medians of separate runs, not paired samples.
+- wip minus wslc is a difference of medians of separate runs, not paired samples.
 - Host CPU and memory are host-wide; their change against the baseline includes other activity.
+  The baseline stops only the measured backend.
 - Anything N/A, and anything that failed.
 
 ## Improvement ideas
