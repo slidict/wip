@@ -53,6 +53,15 @@ param(
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot 'matrix-stats.ps1')
 
+# Resolved once, here: every later step, background job and container mount gets the same
+# absolute path (see Resolve-MatrixPath).
+$WindowsSourceDir = Resolve-MatrixPath $WindowsSourceDir
+$OutDir = Resolve-MatrixPath $OutDir
+# The toolbox image every backend runs: the tag until the preflight has built it, then its
+# image ID, which wslc, wip and docker all receive, so they cannot run different images.
+$script:ToolboxRef = $ToolboxImage
+$script:WipYmlText = $null
+
 $known = @($MatrixScenarioCaches.Keys) + 'resources'
 $unknown = @($Scenarios | Where-Object { $_ -notin $known })
 if ($unknown.Count -gt 0) { throw "Unknown scenario(s): $($unknown -join ', '). Known: $($known -join ', ')." }
@@ -191,6 +200,14 @@ function Get-SourceDir {
     return $script:wslSourceAbs
 }
 
+function Format-CallFailure {
+    # The reason a call failed with the end of its output, or $null when it did not.
+    param($Result, [bool]$ExpectInner, [string]$Failure = '')
+    $why = if ($Failure) { $Failure } else { Get-CallFailure -Result $Result -ExpectInner $ExpectInner }
+    if (-not $why) { return $null }
+    return "${why}: $(Get-Tail ($Result.StdErr + ' ' + $Result.StdOut))".Trim()
+}
+
 function Invoke-BackendCall {
     # Runs `<cli> <arguments>` with the source location as the working directory. From the WSL
     # source the call is made inside the distro and timed there, so wall time excludes the WSL
@@ -203,8 +220,7 @@ function Invoke-BackendCall {
         $r = Invoke-TimedProcess -FilePath (Get-CliPath $cliName) -ArgumentList $resolved -WorkingDirectory $dir
         return [pscustomobject]@{ ExitCode = $r.ExitCode; WallMs = $r.ElapsedMs; OriginLaunchMs = $null; StdOut = $r.StdOut; StdErr = $r.StdErr }
     }
-    $quoted = @($Arguments | ForEach-Object { ConvertTo-BashSingleQuoted ($_.Replace('{{SRC}}', $dir)) })
-    $bash = "cd $(ConvertTo-BashSingleQuoted $dir) && s=`$(date +%s%N); $wslCliName $($quoted -join ' '); rc=`$?; e=`$(date +%s%N); echo; echo WIPBENCH_ORIGIN_NS=`$((e-s)); exit `$rc"
+    $bash = New-WslTimedCommand -Dir $dir -Cli $wslCliName -Arguments @($Arguments | ForEach-Object { $_.Replace('{{SRC}}', $dir) })
     $r = Invoke-TimedWsl -Distro $WslDistro -BashCommand $bash
     $originNs = Get-MarkerValue -Text $r.StdOut -Name 'WIPBENCH_ORIGIN_NS'
     $wall = if ($null -ne $originNs) { $originNs / 1e6 } else { $null }
@@ -215,9 +231,10 @@ function Get-RunArguments {
     # A one-off toolbox container with the source mounted at /work, running $Command.
     param([string[]]$Command)
     switch ($Backend) {
-        'wslc' { return @('run', '--rm', '-v', '.:/work', '-w', '/work', $ToolboxImage) + $Command }
+        'wslc' { return @('run', '--rm', '-v', '.:/work', '-w', '/work', $script:ToolboxRef) + $Command }
+        # The image comes from the generated wip.yml, which names the same image ID.
         'wip' { return @('run') + $Command }
-        default { return @('run', '--rm', '-v', '{{SRC}}:/work', '-w', '/work', $ToolboxImage) + $Command }
+        default { return @('run', '--rm', '-v', '{{SRC}}:/work', '-w', '/work', $script:ToolboxRef) + $Command }
     }
 }
 
@@ -226,7 +243,7 @@ function Get-LifecycleArguments {
     switch ($Backend) {
         'wslc' {
             switch ($Step) {
-                'start' { return @('run', '-d', '--name', $containerName, '-v', '.:/work', '-w', '/work', $ToolboxImage, 'sleep', '600') }
+                'start' { return @('run', '-d', '--name', $containerName, '-v', '.:/work', '-w', '/work', $script:ToolboxRef, 'sleep', '600') }
                 'ready' { return @('exec', $containerName, 'true') }
                 'remove' { return @('remove', '-f', $containerName) }
             }
@@ -240,7 +257,7 @@ function Get-LifecycleArguments {
         }
         default {
             switch ($Step) {
-                'start' { return @('run', '-d', '--name', $containerName, '-v', '{{SRC}}:/work', '-w', '/work', $ToolboxImage, 'sleep', '600') }
+                'start' { return @('run', '-d', '--name', $containerName, '-v', '{{SRC}}:/work', '-w', '/work', $script:ToolboxRef, 'sleep', '600') }
                 'ready' { return @('exec', $containerName, 'true') }
                 'remove' { return @('rm', '-f', $containerName) }
             }
@@ -256,6 +273,24 @@ function Get-BuildArguments {
     return @('build') + $flag + @('-t', $BuildImage, 'fixture/build')
 }
 
+function Get-EngineCliPath {
+    # The engine's own CLI on Windows: wip drives wslc, so a wip container is a wslc container.
+    param([string]$Why)
+    $engine = if ($isDocker) { Get-CliPath 'docker' } else { Get-CliPath 'wslc' }
+    if (-not $engine) { throw "cannot check the $containerName container ($Why): the engine CLI was not found" }
+    return $engine
+}
+
+function Test-MatrixContainerPresent {
+    # Whether the harness's container exists, read from the engine's own container list.
+    # Throws when the list cannot be read, so "could not tell" never reads as "not there".
+    param([string]$Why)
+    $listArgs = if ($isDocker) { @('ps', '-a', '--filter', "name=$containerName", '--format', '{{json .}}') } else { @('list', '--all', '--format', 'json') }
+    $list = Invoke-TimedProcess -FilePath (Get-EngineCliPath -Why $Why) -ArgumentList $listArgs
+    if ($list.ExitCode -ne 0) { throw "cannot check the $containerName container ($Why): the container list exited $($list.ExitCode): $(Get-Tail $list.StdErr)" }
+    return (Test-MatrixContainerListed -Text $list.StdOut -Name $containerName)
+}
+
 function Remove-MatrixContainer {
     # Removes this harness's container if it exists, and does nothing when it does not, so it
     # can run before every start, before every backend stop and at the end. It uses the
@@ -265,18 +300,12 @@ function Remove-MatrixContainer {
     # container it does not own is running. Throws with the reason when the container is still
     # there afterwards or the list cannot be read; it never swallows a failure.
     param([string]$Why)
-    $engine = if ($isDocker) { Get-CliPath 'docker' } else { Get-CliPath 'wslc' }
-    if (-not $engine) { throw "cannot check for a leftover $containerName container ($Why): the engine CLI was not found" }
     # A stopped Docker Desktop runs no container, and the next start goes through this check again.
     if ($isDocker -and -not (Test-DockerReady)) { return }
-    $listArgs = if ($isDocker) { @('ps', '-a', '--filter', "name=$containerName", '--format', '{{json .}}') } else { @('list', '--all', '--format', 'json') }
-    $list = Invoke-TimedProcess -FilePath $engine -ArgumentList $listArgs
-    if ($list.ExitCode -ne 0) { throw "cannot check for a leftover $containerName container ($Why): the container list exited $($list.ExitCode): $(Get-Tail $list.StdErr)" }
-    if (-not (Test-MatrixContainerListed -Text $list.StdOut -Name $containerName)) { return }
+    if (-not (Test-MatrixContainerPresent -Why $Why)) { return }
     $removeArgs = if ($isDocker) { @('rm', '-f', $containerName) } else { @('remove', '-f', $containerName) }
-    $removed = Invoke-TimedProcess -FilePath $engine -ArgumentList $removeArgs
-    $again = Invoke-TimedProcess -FilePath $engine -ArgumentList $listArgs
-    if ($again.ExitCode -ne 0 -or (Test-MatrixContainerListed -Text $again.StdOut -Name $containerName)) {
+    $removed = Invoke-TimedProcess -FilePath (Get-EngineCliPath -Why $Why) -ArgumentList $removeArgs
+    if (Test-MatrixContainerPresent -Why $Why) {
         throw "could not remove the leftover $containerName container ($Why): remove exited $($removed.ExitCode): $(Get-Tail ($removed.StdErr + ' ' + $removed.StdOut)). Remove it by hand and run again"
     }
     Write-Log "removed a leftover $containerName container ($Why)"
@@ -309,9 +338,10 @@ function Stop-BackendInfra {
 }
 
 function Test-BackendRunning {
+    # An unreadable session count counts as running, so the end of the run never terminates a
+    # session the harness cannot prove it started.
     if ($isDocker) { return (Test-DockerReady) }
-    $count = Get-WslcSessionCount
-    return ($null -ne $count -and $count -gt 0)
+    return (Test-WslcSessionRunning (Get-WslcSessionCount))
 }
 
 function Restart-BackendInfra {
@@ -344,11 +374,17 @@ function Get-HelpText {
 }
 
 function New-MatrixEnvironment {
-    param([hashtable]$Images = @{})
+    # IDictionary, not hashtable: Get-ImageFacts returns an ordered dictionary, which a
+    # [hashtable] parameter does not accept.
+    param([System.Collections.IDictionary]$Images = @{})
     $powerRaw = Get-Safely { (powercfg /getactivescheme 2>&1) -join ' ' }
     $wslRaw = Get-Safely { Get-WslVersionText }
     $wslconfigPath = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.wslconfig' } else { $null }
-    $settingsJson = Get-Safely { Get-DockerDesktopSettingsJson }
+    # Read directly, not through Get-Safely: its "unavailable: ..." text is not JSON, and an
+    # absent file must read as "not found", not as an invalid file.
+    $settingsJson = $null
+    $settingsError = $null
+    try { $settingsJson = Get-DockerDesktopSettingsJson } catch { $settingsError = "unavailable: $($_.Exception.Message)" }
     $environment = [ordered]@{
         capturedAt = (Get-Date).ToString('o')
         harness    = [ordered]@{
@@ -392,28 +428,40 @@ function New-MatrixEnvironment {
             # Only the performance settings; path-valued keys such as kernel or swapFile are left out.
             wslconfig  = (Get-Safely { if ($wslconfigPath -and (Test-Path $wslconfigPath)) { Select-WslConfigSettings (Get-Content $wslconfigPath -Raw) } else { 'absent' } })
         }
-        wslc       = [ordered]@{
-            found       = [bool](Get-CliPath 'wslc')
-            fileVersion = (Get-Safely { Get-FileVersion (Get-CliPath 'wslc') })
-        }
-        wip        = [ordered]@{
-            found       = [bool](Get-CliPath 'wip')
-            fileVersion = (Get-Safely { Get-FileVersion (Get-CliPath 'wip') })
-            versionRaw  = (Get-Safely { if (Get-CliPath 'wip') { ((wip --version 2>&1) -join ' | ') } else { 'not found' } })
-        }
-        dockerDesktop = [ordered]@{
-            appVersion    = (Get-Safely { Get-FileVersion $dockerDesktopExe })
-            cliVersionRaw = (Get-Safely { if (Get-CliPath 'docker') { ((docker version --format '{{.Client.Version}} (client) / {{.Server.Version}} (server)' 2>&1) -join ' | ') } else { 'not found' } })
-            context       = (Get-Safely { if (Get-CliPath 'docker') { Get-DockerContextName } else { 'not found' } })
-            engine        = (Get-DockerDesktopEngine $settingsJson)
-            settings      = (Select-DockerDesktopSettings $settingsJson)
-        }
         # Whether the other backend was running too: its VM competes for the same CPU and memory.
         isolation  = [ordered]@{
             dockerDesktopRunning = (Get-Safely { [bool](Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue) })
             wslcSessions         = (Get-Safely { if (Get-CliPath 'wslc') { Get-WslcSessionCount } else { 'wslc not found' } })
         }
         images     = $Images
+    }
+    # Only the tools the measured backend runs; see Get-MatrixEnvironmentSections.
+    foreach ($section in (Get-MatrixEnvironmentSections $Backend)) {
+        switch ($section) {
+            'wslc' {
+                $environment.wslc = [ordered]@{
+                    found       = [bool](Get-CliPath 'wslc')
+                    fileVersion = (Get-Safely { Get-FileVersion (Get-CliPath 'wslc') })
+                }
+            }
+            'wip' {
+                $environment.wip = [ordered]@{
+                    found       = [bool](Get-CliPath 'wip')
+                    fileVersion = (Get-Safely { Get-FileVersion (Get-CliPath 'wip') })
+                    versionRaw  = (Get-Safely { if (Get-CliPath 'wip') { ((wip --version 2>&1) -join ' | ') } else { 'not found' } })
+                }
+            }
+            'dockerDesktop' {
+                $environment.dockerDesktop = [ordered]@{
+                    appVersion    = (Get-Safely { Get-FileVersion $dockerDesktopExe })
+                    cliVersionRaw = (Get-Safely { if (Get-CliPath 'docker') { ((docker version --format '{{.Client.Version}} (client) / {{.Server.Version}} (server)' 2>&1) -join ' | ') } else { 'not found' } })
+                    context       = (Get-Safely { if (Get-CliPath 'docker') { Get-DockerContextName } else { 'not found' } })
+                    settingsFile  = $(if ($settingsError) { $settingsError } elseif ($settingsJson) { 'found' } else { 'not found' })
+                    engine        = $(if ($settingsError) { [ordered]@{ engine = 'unknown'; evidence = $settingsError } } else { Get-DockerDesktopEngine $settingsJson })
+                    settings      = (Select-DockerDesktopSettings $settingsJson)
+                }
+            }
+        }
     }
     (Protect-Output ($environment | ConvertTo-Json -Depth 8)) | Out-File -FilePath $environmentPath -Encoding utf8
 }
@@ -440,6 +488,7 @@ function Get-ImageFacts {
     $images = [ordered]@{}
     $nodeBase = (Select-String -Path (Join-Path $matrixDir 'fixture\build\Dockerfile') -Pattern '^FROM\s+(\S+)').Matches[0].Groups[1].Value
     $rubyBase = (Select-String -Path (Join-Path $matrixDir 'toolbox\Dockerfile') -Pattern '^FROM\s+(\S+)').Matches[0].Groups[1].Value
+    $images.toolboxRef = $script:ToolboxRef
     $images.toolboxBase = $rubyBase
     $images.buildBase = $nodeBase
     if ($isDocker) {
@@ -468,6 +517,7 @@ function Invoke-Preflight {
         if ($pull.ExitCode -ne 0) { throw "preflight: docker pull $nodeBase failed: $(Get-Tail $pull.StdErr)" }
         $build = Invoke-TimedProcess -FilePath (Get-CliPath 'docker') -ArgumentList @('build', '-t', $ToolboxImage, (Join-Path $matrixDir 'toolbox'))
         if ($build.ExitCode -ne 0) { throw "preflight: docker build of the toolbox failed: $(Get-Tail $build.StdErr)" }
+        Set-ToolboxRef -Inspect @('image', 'inspect', '--format', '{{.Id}}', $ToolboxImage)
         return
     }
     $infra = Start-WslcInfra
@@ -478,6 +528,21 @@ function Invoke-Preflight {
     if ($pull.ExitCode -ne 0) { throw "preflight: wslc pull $nodeBase failed: $(Get-Tail $pull.StdErr)" }
     $build = Invoke-TimedProcess -FilePath (Get-CliPath 'wslc') -ArgumentList @('build', '-t', $ToolboxImage, (Join-Path $matrixDir 'toolbox'))
     if ($build.ExitCode -ne 0) { throw "preflight: wslc build of the toolbox failed: $(Get-Tail $build.StdErr)" }
+    Set-ToolboxRef -Inspect @('inspect', '--type', 'image', '--format', 'json', $ToolboxImage)
+}
+
+function Set-ToolboxRef {
+    # Pins the toolbox to the image ID just built, for every later call of every backend, and
+    # writes the same ID and the -BuildImage tag into the wip.yml each source location gets.
+    # Throws when the ID cannot be read: running by tag could compare different images.
+    param([string[]]$Inspect)
+    $engine = if ($isDocker) { Get-CliPath 'docker' } else { Get-CliPath 'wslc' }
+    $inspected = Invoke-TimedProcess -FilePath $engine -ArgumentList $Inspect
+    if ($inspected.ExitCode -ne 0) { throw "preflight: could not read the toolbox image ID ($(Split-Path -Leaf $engine) $($Inspect -join ' ') exited $($inspected.ExitCode)): $(Get-Tail $inspected.StdErr)" }
+    try { $script:ToolboxRef = Get-ImageIdFromInspect $inspected.StdOut }
+    catch { throw "preflight: could not read the toolbox image ID: $($_.Exception.Message)" }
+    $script:WipYmlText = New-MatrixWipYml -Template (Get-Content -Path (Join-Path $matrixDir 'wip.yml') -Raw) -ToolboxImage $script:ToolboxRef -BuildImage $BuildImage
+    Write-Log "toolbox image pinned to $($script:ToolboxRef)"
 }
 
 function Initialize-Source {
@@ -492,15 +557,19 @@ function Initialize-Source {
             New-Item -ItemType Directory -Path $WindowsSourceDir -Force -ErrorAction Stop | Out-Null
             Remove-Item -Path (Join-Path $WindowsSourceDir 'fixture') -Recurse -Force -ErrorAction SilentlyContinue
             Copy-Item -Path (Join-Path $matrixDir 'fixture') -Destination (Join-Path $WindowsSourceDir 'fixture') -Recurse -ErrorAction Stop
-            Copy-Item -Path (Join-Path $matrixDir 'wip.yml') -Destination (Join-Path $WindowsSourceDir 'wip.yml') -Force -ErrorAction Stop
+            # UTF-8 without a byte order mark, which Windows PowerShell 5.1's Set-Content would add.
+            [System.IO.File]::WriteAllText((Join-Path $WindowsSourceDir 'wip.yml'), $script:WipYmlText, (New-Object System.Text.UTF8Encoding($false)))
             Set-Content -Path (Join-Path $WindowsSourceDir '.wipbench-sentinel') -Value $token -NoNewline -Encoding ascii -ErrorAction Stop
         } catch { return "could not copy the fixture into the Windows source location: $($_.Exception.Message)" }
     } else {
         if ($script:wslUnavailable) { return $script:wslUnavailable }
         $dir = ConvertTo-BashSingleQuoted $script:wslSourceAbs
         $fixture = ConvertTo-BashSingleQuoted (ConvertTo-WslPath (Join-Path $matrixDir 'fixture'))
-        $wipYml = ConvertTo-BashSingleQuoted (ConvertTo-WslPath (Join-Path $matrixDir 'wip.yml'))
+        $generated = Join-Path ([System.IO.Path]::GetTempPath()) ('wipbench-wip-' + [guid]::NewGuid().ToString('n') + '.yml')
+        [System.IO.File]::WriteAllText($generated, $script:WipYmlText, (New-Object System.Text.UTF8Encoding($false)))
+        $wipYml = ConvertTo-BashSingleQuoted (ConvertTo-WslPath $generated)
         $copy = Invoke-TimedWsl -Distro $WslDistro -BashCommand "mkdir -p $dir && rm -rf $dir/fixture && cp -r $fixture $dir/fixture && cp $wipYml $dir/wip.yml && printf %s $token > $dir/.wipbench-sentinel"
+        Remove-Item -Path $generated -Force -ErrorAction SilentlyContinue
         if ($copy.ExitCode -ne 0) { return "could not copy the fixture into the WSL source location: $(Get-Tail $copy.StdErr)" }
         if (-not $isDocker) {
             $probe = Invoke-TimedWsl -Distro $WslDistro -BashCommand "command -v $wslCliName"
@@ -527,11 +596,12 @@ function Add-CallRow {
     # Records one call. A run is ok when the CLI exited 0, its wall time was read, and, when
     # the call ran a workload, the workload reported its own time.
     param([string]$SourceName, [string]$Scenario, [string]$Metric, [string]$CacheState, [int]$RunNumber,
-        $Result, [bool]$ExpectInner, $InfraStartMs = $null, [string]$Note = '')
+        $Result, [bool]$ExpectInner, $InfraStartMs = $null, [string]$Note = '', [string]$Failure = '')
+    # -Failure fails a call whose exit code says it succeeded (wip down exits 0 either way).
     $inner = Get-MarkerValue -Text $Result.StdOut -Name 'WIPBENCH_INNER_MS'
-    $ok = $Result.ExitCode -eq 0 -and $null -ne $Result.WallMs -and (-not $ExpectInner -or $null -ne $inner)
+    $why = if ($Failure) { $Failure } else { Get-CallFailure -Result $Result -ExpectInner $ExpectInner }
+    $ok = -not $why
     if (-not $ok) {
-        $why = if ($Result.ExitCode -ne 0) { "exit $($Result.ExitCode)" } elseif ($null -eq $Result.WallMs) { 'no wall time' } else { 'no WIPBENCH_INNER_MS from the workload' }
         $Note = "$Note ${why}: $(Get-Tail ($Result.StdErr + ' ' + $Result.StdOut))".Trim()
     }
     $overhead = $null
@@ -565,12 +635,9 @@ function Invoke-LifecycleRun {
         $clock.Stop()
     } else {
         $dir = $script:wslSourceAbs
-        $startArgs = @(Get-LifecycleArguments 'start' | ForEach-Object { ConvertTo-BashSingleQuoted ($_.Replace('{{SRC}}', $dir)) }) -join ' '
-        $readyArgs = @(Get-LifecycleArguments 'ready' | ForEach-Object { ConvertTo-BashSingleQuoted ($_.Replace('{{SRC}}', $dir)) }) -join ' '
-        $timeoutNs = [int64]($ReadyTimeoutSec * 1e9)
-        $bash = "cd $(ConvertTo-BashSingleQuoted $dir) && s=`$(date +%s%N); $wslCliName $startArgs; rc=`$?; e=`$(date +%s%N); echo; echo WIPBENCH_ORIGIN_NS=`$((e-s)); " +
-            "if [ `$rc -eq 0 ]; then while :; do if $wslCliName $readyArgs >/dev/null 2>&1; then r=`$(date +%s%N); echo WIPBENCH_READY_NS=`$((r-s)); break; fi; " +
-            "[ `$((`$(date +%s%N)-s)) -ge $timeoutNs ] && break; sleep 0.1; done; fi; exit `$rc"
+        $bash = New-WslReadyCommand -Dir $dir -Cli $wslCliName -TimeoutSec $ReadyTimeoutSec `
+            -StartArguments @(Get-LifecycleArguments 'start' | ForEach-Object { $_.Replace('{{SRC}}', $dir) }) `
+            -ReadyArguments @(Get-LifecycleArguments 'ready' | ForEach-Object { $_.Replace('{{SRC}}', $dir) })
         $r = Invoke-TimedWsl -Distro $WslDistro -BashCommand $bash
         $originNs = Get-MarkerValue -Text $r.StdOut -Name 'WIPBENCH_ORIGIN_NS'
         $readyNs = Get-MarkerValue -Text $r.StdOut -Name 'WIPBENCH_READY_NS'
@@ -578,11 +645,24 @@ function Invoke-LifecycleRun {
         if ($null -ne $readyNs) { $ready = $readyNs / 1e6 }
     }
     $remove = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-LifecycleArguments 'remove')
-    if (-not $Record) { return }
-    Add-CallRow -SourceName $SourceName -Scenario 'container-lifecycle' -Metric 'container-start' -CacheState $CacheState -RunNumber $RunNumber -Result $start -ExpectInner $false -InfraStartMs $InfraStartMs
+    # Checked untimed, after the call: an exit code 0 is not proof (wip down exits 0 even when
+    # it removed nothing).
+    $removeFailure = ''
+    if ($remove.ExitCode -eq 0) {
+        try { if (Test-MatrixContainerPresent -Why 'after container-remove') { $removeFailure = 'exit 0, but the container still exists' } }
+        catch { $removeFailure = $_.Exception.Message }
+    }
     $readyResult = [pscustomobject]@{ ExitCode = $(if ($null -ne $ready) { 0 } else { 1 }); WallMs = $ready; OriginLaunchMs = $null; StdOut = ''; StdErr = $(if ($null -eq $ready) { "not ready within $ReadyTimeoutSec s" } else { '' }) }
-    Add-CallRow -SourceName $SourceName -Scenario 'container-lifecycle' -Metric 'container-ready' -CacheState $CacheState -RunNumber $RunNumber -Result $readyResult -ExpectInner $false -InfraStartMs $InfraStartMs -Note 'start command until the first successful exec, polled every 100 ms'
-    Add-CallRow -SourceName $SourceName -Scenario 'container-lifecycle' -Metric 'container-remove' -CacheState $CacheState -RunNumber $RunNumber -Result $remove -ExpectInner $false -InfraStartMs $InfraStartMs
+    if ($Record) {
+        Add-CallRow -SourceName $SourceName -Scenario 'container-lifecycle' -Metric 'container-start' -CacheState $CacheState -RunNumber $RunNumber -Result $start -ExpectInner $false -InfraStartMs $InfraStartMs
+        Add-CallRow -SourceName $SourceName -Scenario 'container-lifecycle' -Metric 'container-ready' -CacheState $CacheState -RunNumber $RunNumber -Result $readyResult -ExpectInner $false -InfraStartMs $InfraStartMs -Note 'start command until the first successful exec, polled every 100 ms'
+        Add-CallRow -SourceName $SourceName -Scenario 'container-lifecycle' -Metric 'container-remove' -CacheState $CacheState -RunNumber $RunNumber -Result $remove -ExpectInner $false -InfraStartMs $InfraStartMs -Failure $removeFailure
+    }
+    foreach ($check in @(@{ r = $start; f = '' }, @{ r = $readyResult; f = '' }, @{ r = $remove; f = $removeFailure })) {
+        $failure = Format-CallFailure -Result $check.r -ExpectInner $false -Failure $check.f
+        if ($failure) { return $failure }
+    }
+    return $null
 }
 
 function Invoke-ConcurrentRun {
@@ -606,8 +686,7 @@ function Invoke-ConcurrentRun {
                     $resolved = @($arguments | ForEach-Object { $_.Replace('{{SRC}}', $windowsDir) })
                     $path = (Get-Command $cli -CommandType Application | Select-Object -First 1).Source
                 } else {
-                    $quoted = @($arguments | ForEach-Object { ConvertTo-BashSingleQuoted ($_.Replace('{{SRC}}', $wslDir)) })
-                    $bash = "cd $(ConvertTo-BashSingleQuoted $wslDir) && s=`$(date +%s%N); $wslCli $($quoted -join ' '); rc=`$?; e=`$(date +%s%N); echo; echo WIPBENCH_START_NS=`$s; echo WIPBENCH_END_NS=`$e; exit `$rc"
+                    $bash = New-WslSpanCommand -Dir $wslDir -Cli $wslCli -Arguments @($arguments | ForEach-Object { $_.Replace('{{SRC}}', $wslDir) })
                 }
                 New-Item -ItemType File -Path (Join-Path $sync "ready-$index") | Out-Null
                 $wait = [System.Diagnostics.Stopwatch]::StartNew()
@@ -639,7 +718,6 @@ function Invoke-ConcurrentRun {
         $jobs | Remove-Job -Force -ErrorAction SilentlyContinue
         Remove-Item -Path $sync -Recurse -Force -ErrorAction SilentlyContinue
     }
-    if (-not $Record) { return }
     if ($SourceName -eq 'windows') {
         $starts = @($results | ForEach-Object { $_.Start } | Where-Object { $null -ne $_ })
         $ends = @($results | ForEach-Object { $_.End } | Where-Object { $null -ne $_ })
@@ -660,10 +738,13 @@ function Invoke-ConcurrentRun {
         StdOut = $(if ($null -ne $slowest) { "WIPBENCH_INNER_MS=$($slowest.ToString([System.Globalization.CultureInfo]::InvariantCulture))" } else { '' })
         StdErr = $stderr
     }
-    Add-CallRow -SourceName $SourceName -Scenario 'concurrent-test-run' -Metric 'concurrent-test-run' -CacheState 'warm' -RunNumber $RunNumber -Result $combined -ExpectInner $true -Note "$Concurrency calls released together; first start to last end"
+    if ($Record) { Add-CallRow -SourceName $SourceName -Scenario 'concurrent-test-run' -Metric 'concurrent-test-run' -CacheState 'warm' -RunNumber $RunNumber -Result $combined -ExpectInner $true -Note "$Concurrency calls released together; first start to last end" }
+    return (Format-CallFailure -Result $combined -ExpectInner $true)
 }
 
 function Invoke-ScenarioRun {
+    # Returns why the run failed, or $null; with -Record $false (a warm-up) nothing is written,
+    # and the caller decides what a failure means.
     param([string]$Scenario, [string]$SourceName, [string]$CacheState, [int]$RunNumber, [bool]$Record = $true)
     $infraMs = $null
     $restartsBackend = $CacheState -eq 'cold' -and $Scenario -notin @('image-build', 'bundle-install', 'npm-install')
@@ -675,7 +756,7 @@ function Invoke-ScenarioRun {
                     Add-MatrixRow @{ source = $SourceName; scenario = $Scenario; metric = $metric; cache = $CacheState; run = $RunNumber; status = 'failed'; note = "cold reset failed: $($_.Exception.Message)" }
                 }
             }
-            return
+            return "cold reset failed: $($_.Exception.Message)"
         }
     }
     $runId = "$Scenario-$SourceName-$CacheState-$RunNumber"
@@ -683,13 +764,15 @@ function Invoke-ScenarioRun {
         'cli-startup' {
             $r = Invoke-BackendCall -SourceName $SourceName -Arguments @('--help')
             if ($Record) { Add-CallRow -SourceName $SourceName -Scenario $Scenario -Metric $Scenario -CacheState $CacheState -RunNumber $RunNumber -Result $r -ExpectInner $false -Note "$cliName --help" }
+            return (Format-CallFailure -Result $r -ExpectInner $false)
         }
-        'container-lifecycle' { Invoke-LifecycleRun -SourceName $SourceName -CacheState $CacheState -RunNumber $RunNumber -InfraStartMs $infraMs -Record $Record }
+        'container-lifecycle' { return (Invoke-LifecycleRun -SourceName $SourceName -CacheState $CacheState -RunNumber $RunNumber -InfraStartMs $infraMs -Record $Record) }
         'image-build' {
             $r = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-BuildArguments -NoCache ($CacheState -eq 'cold'))
             if ($Record) { Add-CallRow -SourceName $SourceName -Scenario $Scenario -Metric $Scenario -CacheState $CacheState -RunNumber $RunNumber -Result $r -ExpectInner $false }
+            return (Format-CallFailure -Result $r -ExpectInner $false)
         }
-        'concurrent-test-run' { Invoke-ConcurrentRun -SourceName $SourceName -RunNumber $RunNumber -Record $Record }
+        'concurrent-test-run' { return (Invoke-ConcurrentRun -SourceName $SourceName -RunNumber $RunNumber -Record $Record) }
         default {
             $command = @('node', '/opt/wipbench/inner.mjs', $Scenario, $runId)
             if ($Scenario -in @('bundle-install', 'npm-install')) { $command += $CacheState }
@@ -699,6 +782,37 @@ function Invoke-ScenarioRun {
             # counted as the timed call's overhead.
             $clean = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-RunArguments @('node', '/opt/wipbench/inner.mjs', 'cleanup', $runId))
             if ($clean.ExitCode -ne 0) { Write-Log "cleanup of $runId failed (exit $($clean.ExitCode)): $(Get-Tail $clean.StdErr)" }
+            return (Format-CallFailure -Result $r -ExpectInner $true)
+        }
+    }
+}
+
+function Invoke-MatrixCombination {
+    # One scenario, source location and cache state: the warm-ups, then -Runs timed runs. A
+    # failed warm-up leaves the warm state unreached, so this combination is N/A with the
+    # reason and nothing of it is timed; a failed timed run is a failed row. Neither stops the
+    # other combinations.
+    param([string]$Scenario, [string]$SourceName, [string]$CacheState)
+    Write-Log "=== $Scenario source=$SourceName cache=$CacheState ==="
+    if ($CacheState -ne 'cold') {
+        $warmupFailure = $null
+        for ($w = 1; $w -le $Warmups -and -not $warmupFailure; $w++) {
+            try { $failure = Invoke-ScenarioRun -Scenario $Scenario -SourceName $SourceName -CacheState $CacheState -RunNumber 0 -Record $false }
+            catch { $failure = "harness error: $($_.Exception.Message)" }
+            if ($failure) { $warmupFailure = "warm-up $w of $Warmups failed, so the warm state was not reached: $failure" }
+        }
+        if ($warmupFailure) {
+            Write-Log "$Scenario source=$SourceName cache=$CacheState is N/A: $warmupFailure"
+            Add-NaRows -Scenario $Scenario -SourceName $SourceName -Reason $warmupFailure -Caches @($CacheState)
+            return
+        }
+    }
+    for ($run = 1; $run -le $Runs; $run++) {
+        try { $null = Invoke-ScenarioRun -Scenario $Scenario -SourceName $SourceName -CacheState $CacheState -RunNumber $run }
+        catch {
+            foreach ($metric in (Get-ScenarioMetrics $Scenario)) {
+                Add-MatrixRow @{ source = $SourceName; scenario = $Scenario; metric = $metric; cache = $CacheState; run = $run; status = 'failed'; note = "harness error: $($_.Exception.Message)" }
+            }
         }
     }
 }
@@ -840,18 +954,7 @@ try {
                     $why = Get-ColdBuildUnsupportedReason
                     if ($why) { Add-NaRows -Scenario $scenario -SourceName $sourceName -Reason $why -Caches @('cold'); continue }
                 }
-                Write-Log "=== $scenario source=$sourceName cache=$cacheState ==="
-                if ($cacheState -ne 'cold') {
-                    for ($w = 1; $w -le $Warmups; $w++) { Invoke-ScenarioRun -Scenario $scenario -SourceName $sourceName -CacheState $cacheState -RunNumber 0 -Record $false }
-                }
-                for ($run = 1; $run -le $Runs; $run++) {
-                    try { Invoke-ScenarioRun -Scenario $scenario -SourceName $sourceName -CacheState $cacheState -RunNumber $run }
-                    catch {
-                        foreach ($metric in (Get-ScenarioMetrics $scenario)) {
-                            Add-MatrixRow @{ source = $sourceName; scenario = $scenario; metric = $metric; cache = $cacheState; run = $run; status = 'failed'; note = "harness error: $($_.Exception.Message)" }
-                        }
-                    }
-                }
+                Invoke-MatrixCombination -Scenario $scenario -SourceName $sourceName -CacheState $cacheState
             }
         }
     }

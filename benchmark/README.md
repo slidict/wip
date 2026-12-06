@@ -33,7 +33,7 @@ The source is bind-mounted at `/work` in a toolbox container (`matrix/toolbox`: 
 | Scenario | Metric(s) | cold | warm |
 |---|---|---|---|
 | `cli-startup` | `<cli> --help` | n/a | n/a |
-| `container-lifecycle` | `container-start` (`run -d`), `container-ready` (start until the first successful `exec`, polled every 100 ms in the shell the calls are made from), `container-remove` | backend restarted before each run | backend already running |
+| `container-lifecycle` | `container-start` (`run -d`), `container-ready` (start until the first successful `exec`, polled every 100 ms in the shell the calls are made from), `container-remove` (ok only when the container is gone afterwards: `wip down` exits 0 either way) | backend restarted before each run | backend already running |
 | `image-build` | build of `matrix/fixture/build` (network-free) | `--no-cache`; the base image is already pulled | rebuild of an unchanged context |
 | `git-grep`, `git-worktree` | `git grep`, `git worktree add` in a 5,000-file repository | backend restarted before each run | after one untimed run |
 | `small-io`, `large-io` | 2,000 × 4 KiB files written, read, deleted; one 256 MiB file written with fsync, read, deleted | as above | as above |
@@ -70,6 +70,9 @@ medians of separate runs, not paired samples.
 - Statistics are the median, p10, p90 and IQR (linear interpolation between ranks, as Excel's `PERCENTILE.INC`), min and max, over successful runs only. Failed runs are counted and kept in `runs.csv` with their error; they are not retried silently.
 - Every raw sample is kept: `runs.csv` (one row per timed run) and `samples.csv` (one row per host sample).
 - Network: package-install cold runs download from the public registries, so they include network time and vary with it; warm runs install offline. Image builds and every other workload use no network. The toolbox image and the build fixture's base image are prepared before timing starts.
+- Same image: after building the toolbox, the preflight reads its image ID (`sha256:...`), and every backend runs that ID, not the tag. For `wip`, each source location gets a `wip.yml` generated from `matrix/wip.yml` with that ID as its image and `-BuildImage` as its build tag. If the ID cannot be read, the preflight fails and the backend is N/A.
+- Relative `-WindowsSourceDir` and `-OutDir` are resolved to absolute paths once, at start-up.
+- The end of a run stops the backend only when it was confirmed stopped at the start. A WSLC session count that cannot be read counts as running, so a session the harness did not start is never terminated at the end. (Cold runs and the resource baseline still terminate the session, which is why the harness refuses to run beside containers it did not create.)
 - Isolation: the harness refuses to run while the backend has containers it did not create, because the cold runs restart the backend. It creates one container at a time (`wip-bench-matrix`) and removes it after each use. A leftover one is removed before each start, before each backend stop (so before every cold run) and at the end; when it cannot be removed, the affected run fails with the reason, and a failure at the end is written to `run.log` and shown as a warning. It never prunes images, volumes or build caches.
 
 ### Running it by hand
@@ -211,11 +214,13 @@ A cell is N/A, with its reason in the `note` column and in the report, when:
 - the source location cannot be reached: the distro does not start, the CLI is not reachable from it, or the container does not see a sentinel file written into the location through its bind mount (an empty mount would otherwise measure the wrong file system);
 - a cold image build is requested but the CLI's own `build --help` does not list `--no-cache`;
 - the fixture could not be prepared in that location;
+- a warm-up failed, so the warm state was not reached: that scenario, source location and cache state only;
 - for the Docker Desktop backends from the WSL source, `docker` inside the distro does not reach the engine (the Windows source is still measured);
 - the preflight (toolbox image build, base image pull, the check for containers the harness did not create) fails: every cell of that backend, with the reason.
 
 One unavailable source location never stops the other: each is prepared and checked on its
-own, and cold runs from the Windows source do not wait for the WSL integration.
+own, cold runs from the Windows source do not wait for the WSL integration, and a failed
+warm-up affects only its own combination.
 
 Nothing is substituted for an N/A cell: another backend's or location's result never stands in
 for it.

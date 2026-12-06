@@ -424,12 +424,57 @@ function Invoke-TimedProcess {
     }
 }
 
+function Get-WslArgumentList {
+    # --exec, not --: after `--` the launcher hands the rest of its command line to the distro's
+    # default shell, which expands $(...), $((...)) and $var inside the double-quoted bash
+    # command before bash itself runs it. Timing variables set inside the command were then
+    # empty, and every WSL-side time came out as 0. --exec starts bash directly, so the command
+    # reaches bash exactly as built, and its variables are evaluated there.
+    param([string]$Distro, [string]$BashCommand)
+    return @('-d', $Distro, '--exec', 'bash', '-lc', $BashCommand)
+}
+
 function Invoke-TimedWsl {
     param(
         [string]$Distro,
         [string]$BashCommand
     )
-    return Invoke-TimedProcess -FilePath (Get-WslLauncher) -ArgumentList @('-d', $Distro, '--', 'bash', '-lc', $BashCommand)
+    return Invoke-TimedProcess -FilePath (Get-WslLauncher) -ArgumentList (Get-WslArgumentList -Distro $Distro -BashCommand $BashCommand)
+}
+
+# Bash commands that time a CLI call inside the distro. Built with single-quoted PowerShell
+# strings, so nothing in them is expanded on the Windows side either; Test-BackendMatrix.ps1
+# runs them with a real bash. Arguments are quoted here; '{{SRC}}' must already be replaced.
+
+function New-WslTimedCommand {
+    # One call: prints WIPBENCH_ORIGIN_NS, the call's own duration, and exits with its code.
+    param([string]$Dir, [string]$Cli, [string[]]$Arguments)
+    $call = (@($Cli) + @($Arguments | ForEach-Object { ConvertTo-BashSingleQuoted $_ })) -join ' '
+    return 'cd ' + (ConvertTo-BashSingleQuoted $Dir) + ' && s=$(date +%s%N); ' + $call +
+        '; rc=$?; e=$(date +%s%N); echo; echo WIPBENCH_ORIGIN_NS=$((e-s)); exit $rc'
+}
+
+function New-WslSpanCommand {
+    # One call of a set run side by side: prints its start and end (WIPBENCH_START_NS,
+    # WIPBENCH_END_NS) on the distro's clock, so the set's span can be taken across calls.
+    param([string]$Dir, [string]$Cli, [string[]]$Arguments)
+    $call = (@($Cli) + @($Arguments | ForEach-Object { ConvertTo-BashSingleQuoted $_ })) -join ' '
+    return 'cd ' + (ConvertTo-BashSingleQuoted $Dir) + ' && s=$(date +%s%N); ' + $call +
+        '; rc=$?; e=$(date +%s%N); echo; echo WIPBENCH_START_NS=$s; echo WIPBENCH_END_NS=$e; exit $rc'
+}
+
+function New-WslReadyCommand {
+    # Start a container, then probe it every 100 ms until a probe succeeds or TimeoutSec
+    # passes. Prints WIPBENCH_ORIGIN_NS (the start call) and WIPBENCH_READY_NS (start until the
+    # first successful probe), both measured from the start call's beginning.
+    param([string]$Dir, [string]$Cli, [string[]]$StartArguments, [string[]]$ReadyArguments, [double]$TimeoutSec)
+    $start = (@($Cli) + @($StartArguments | ForEach-Object { ConvertTo-BashSingleQuoted $_ })) -join ' '
+    $ready = (@($Cli) + @($ReadyArguments | ForEach-Object { ConvertTo-BashSingleQuoted $_ })) -join ' '
+    $timeoutNs = ([int64]($TimeoutSec * 1e9)).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    return 'cd ' + (ConvertTo-BashSingleQuoted $Dir) + ' && s=$(date +%s%N); ' + $start +
+        '; rc=$?; e=$(date +%s%N); echo; echo WIPBENCH_ORIGIN_NS=$((e-s)); ' +
+        'if [ $rc -eq 0 ]; then while :; do if ' + $ready + ' >/dev/null 2>&1; then r=$(date +%s%N); echo WIPBENCH_READY_NS=$((r-s)); break; fi; ' +
+        '[ $(($(date +%s%N)-s)) -ge ' + $timeoutNs + ' ] && break; sleep 0.1; done; fi; exit $rc'
 }
 
 function Start-HostSampler {

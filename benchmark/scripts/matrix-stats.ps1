@@ -145,7 +145,9 @@ function Test-MatrixContainerListed {
     $trimmed = $Text.Trim()
     $records = @()
     try {
-        if ($trimmed.StartsWith('[')) { $records = @($trimmed | ConvertFrom-Json) }
+        # ForEach-Object enumerates the array: Windows PowerShell 5.1's ConvertFrom-Json writes
+        # a JSON array as one object, which @() alone would keep as a single nested record.
+        if ($trimmed.StartsWith('[')) { $records = @($trimmed | ConvertFrom-Json | ForEach-Object { $_ }) }
         else { $records = @($trimmed -split "\r?\n" | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json }) }
     } catch { throw "the container list is not JSON: $($_.Exception.Message)" }
     foreach ($record in $records) {
@@ -163,6 +165,78 @@ function Test-MatrixContainerListed {
         if (@($names | ForEach-Object { $_.Trim().TrimStart('/') }) -contains $Name) { return $true }
     }
     return $false
+}
+
+function Get-CallFailure {
+    # Why a timed call failed, or $null when it succeeded: the CLI exited 0, its wall time was
+    # read, and, when the call ran a workload, the workload reported its own time.
+    param($Result, [bool]$ExpectInner)
+    if ($Result.ExitCode -ne 0) { return "exit $($Result.ExitCode)" }
+    if ($null -eq $Result.WallMs) { return 'no wall time' }
+    if ($ExpectInner -and $null -eq (Get-MarkerValue -Text $Result.StdOut -Name 'WIPBENCH_INNER_MS')) { return 'no WIPBENCH_INNER_MS from the workload' }
+    return $null
+}
+
+function Test-WslcSessionRunning {
+    # Whether a WSLC session must be treated as running, from Get-WslcSessionCount. $null means
+    # the count could not be read; that counts as running, so the harness never terminates a
+    # session it cannot prove it started itself.
+    param($Count)
+    return ($null -eq $Count -or $Count -gt 0)
+}
+
+function Resolve-MatrixPath {
+    # An absolute file-system path, resolved once against PowerShell's current location. A
+    # relative path would otherwise be read against whichever directory each later step runs
+    # in, and `docker run -v relative:/work` reads it as a named volume.
+    param([string]$Path)
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
+
+function Get-MatrixEnvironmentSections {
+    # The tool sections environment.json records for a backend: only the tools that backend
+    # runs. wip drives wslc, so wip records both; the Docker Desktop backends record Docker
+    # Desktop only. Whether the other backend was running is in the isolation section instead.
+    param([string]$Backend)
+    switch ($Backend) {
+        'wslc' { return @('wslc') }
+        'wip' { return @('wslc', 'wip') }
+        default { return @('dockerDesktop') }
+    }
+}
+
+function Get-ImageIdFromInspect {
+    # The image ID (sha256:<64 hex>, the digest of the image's configuration) from
+    # `docker image inspect --format '{{.Id}}'` (the bare ID) or `wslc inspect --type image
+    # --format json` (a JSON array with one record). Throws when the output is anything else,
+    # so a run never falls back to a tag.
+    param([string]$Text)
+    $trimmed = ([string]$Text).Trim()
+    if ($trimmed -match '^sha256:[0-9a-f]{64}$') { return $trimmed }
+    try { $records = @($trimmed | ConvertFrom-Json | ForEach-Object { $_ }) } catch { throw 'the image inspect output is neither an image ID nor JSON' }
+    if ($records.Count -ne 1) { throw "the image inspect output has $($records.Count) records, not one" }
+    $id = $null
+    foreach ($name in @('Id', 'ID')) { if ($records[0].PSObject.Properties.Name -contains $name) { $id = [string]$records[0].$name; break } }
+    if ($id -match '^[0-9a-f]{64}$') { $id = "sha256:$id" }
+    if ($id -notmatch '^sha256:[0-9a-f]{64}$') { throw 'the image inspect output has no image ID' }
+    return $id
+}
+
+function New-MatrixWipYml {
+    # matrix/wip.yml with the toolbox image and the build tag the other backends use, so wip
+    # and wslc run the same image (by ID) and build to the same tag. Throws unless each field
+    # occurs exactly once in the template.
+    param([string]$Template, [string]$ToolboxImage, [string]$BuildImage)
+    $text = $Template
+    foreach ($field in @(@{ key = 'image'; value = $ToolboxImage }, @{ key = 'tag'; value = $BuildImage })) {
+        $pattern = '(?m)^(\s+' + $field.key + ':[ \t]*)\S.*$'
+        $found = [regex]::Matches($text, $pattern).Count
+        if ($found -ne 1) { throw "matrix/wip.yml must have exactly one '$($field.key):' line; it has $found" }
+        if ($field.value -notmatch '^[A-Za-z0-9][A-Za-z0-9._:/@-]*$') { throw "not an image reference: $($field.value)" }
+        # The value was checked above to hold no '$', so it is literal in the replacement.
+        $text = [regex]::Replace($text, $pattern, '${1}"' + $field.value + '"')
+    }
+    return $text
 }
 
 function ConvertFrom-KeyValueText {
@@ -218,7 +292,7 @@ function Get-DockerDesktopEngine {
     # mentions VMM is true; 'wsl2' when wslEngineEnabled is true; 'hyperv' when it is false;
     # 'unknown' when the settings say neither. The harness never switches the engine itself.
     param([string]$SettingsJson)
-    if (-not $SettingsJson) { return [ordered]@{ engine = 'unknown'; evidence = 'no Docker Desktop settings file was found' } }
+    if (-not $SettingsJson) { return [ordered]@{ engine = 'unknown'; evidence = 'Docker Desktop settings file not found' } }
     try { $settings = $SettingsJson | ConvertFrom-Json } catch { return [ordered]@{ engine = 'unknown'; evidence = 'the Docker Desktop settings file is not valid JSON' } }
     $vmm = $settings.PSObject.Properties | Where-Object { $_.Name -match '(?i)vmm' -and $_.Value -eq $true } | Select-Object -First 1
     if ($vmm) { return [ordered]@{ engine = 'vmm'; evidence = "$($vmm.Name)=true" } }

@@ -1,5 +1,6 @@
-# Copied to the root of each benchmark source location by Invoke-BackendMatrix.ps1, so the wip
-# backend runs the same toolbox image, mount and working directory as the wslc backend:
+# The template for the wip.yml Invoke-BackendMatrix.ps1 writes to the root of each benchmark
+# source location. It replaces `image:` with the toolbox's image ID and `tag:` with -BuildImage,
+# so the wip backend runs the same image, mount and working directory as the wslc backend:
 # `wip run` for workloads, `wip up -d` / `wip exec` / `wip down` for the container lifecycle,
 # `wip build` for the image build.
 version: 1
