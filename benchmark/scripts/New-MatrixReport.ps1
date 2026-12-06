@@ -5,8 +5,8 @@
 .DESCRIPTION
   Reads runs.csv, samples.csv and environment.json from each -ResultDir (one directory per
   Invoke-BackendMatrix.ps1 run, typically one per backend), and writes markdown tables:
-  median, p10, p90, IQR, min and max per backend, source location and cache state, the wip
-  CLI overhead against wslc, and host CPU and memory per phase. N/A cells keep their reason.
+  median, p10, p90, IQR, min and max per backend, source location and cache state, wip minus
+  wslc, and host CPU and memory per phase. N/A cells keep their reason.
   Also writes summary.json beside the report with the same statistics.
 
   Only what the raw files contain is reported; nothing is estimated. Add the method, findings
@@ -26,14 +26,17 @@ param(
 $rows = New-Object System.Collections.Generic.List[object]
 $samples = New-Object System.Collections.Generic.List[object]
 $environments = New-Object System.Collections.Generic.List[object]
+# Every read stops the report when it fails: runs.csv is required, and samples.csv and
+# environment.json are optional only when absent. A report built without a directory's rows
+# would otherwise look complete.
 foreach ($dir in $ResultDir) {
     $runs = Join-Path $dir 'runs.csv'
-    if (-not (Test-Path $runs)) { throw "$runs not found: not a backend-matrix result directory" }
-    foreach ($row in (Import-Csv $runs)) { $rows.Add($row) }
+    if (-not (Test-Path -LiteralPath $runs -PathType Leaf)) { throw "$runs not found: not a backend-matrix result directory" }
+    foreach ($row in (Import-Csv -LiteralPath $runs -ErrorAction Stop)) { $rows.Add($row) }
     $samplesPath = Join-Path $dir 'samples.csv'
-    if (Test-Path $samplesPath) { foreach ($sample in (Import-Csv $samplesPath)) { $samples.Add($sample) } }
+    if (Test-Path -LiteralPath $samplesPath) { foreach ($sample in (Import-Csv -LiteralPath $samplesPath -ErrorAction Stop)) { $samples.Add($sample) } }
     $environmentPath = Join-Path $dir 'environment.json'
-    if (Test-Path $environmentPath) { $environments.Add((Get-Content $environmentPath -Raw | ConvertFrom-Json)) }
+    if (Test-Path -LiteralPath $environmentPath) { $environments.Add((Get-Content -LiteralPath $environmentPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)) }
 }
 
 $markdown = ConvertTo-MatrixMarkdown -Rows $rows.ToArray() -Samples $samples.ToArray() -Environments $environments.ToArray()

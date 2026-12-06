@@ -167,6 +167,53 @@ function Test-MatrixContainerListed {
     return $false
 }
 
+# The file that marks a source directory as created by Invoke-BackendMatrix.ps1, which may then
+# replace its fixture and wip.yml.
+$MatrixOwnerMarker = '.wipbench-owned'
+
+function Get-SourceDirRefusal {
+    # Why the harness must not write into a Windows source directory, or $null: it may use a
+    # directory that does not exist yet, an empty one, or one it marked as its own. Anything
+    # else could be a project whose fixture directory and wip.yml setup would replace.
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return "the Windows source location is a file, not a directory" }
+    if (Test-Path -LiteralPath (Join-Path $Path $MatrixOwnerMarker)) { return $null }
+    if (@(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop).Count -eq 0) { return $null }
+    return "the Windows source directory is not empty and was not created by this harness (no $MatrixOwnerMarker); choose a new or empty -WindowsSourceDir"
+}
+
+function New-WslClaimCommand {
+    # The bash counterpart of Get-SourceDirRefusal: exits 98 when the directory exists, is not
+    # empty and has no marker; otherwise creates it and marks it.
+    param([string]$Dir)
+    $d = ConvertTo-BashSingleQuoted $Dir
+    $marker = ConvertTo-BashSingleQuoted $MatrixOwnerMarker
+    return "if [ -e $d ] && [ ! -e $d/$marker ] && [ -n `"`$(ls -A $d 2>/dev/null)`" ]; then echo 'not created by this harness' >&2; exit 98; fi; mkdir -p $d && : > $d/$marker"
+}
+
+function Compare-DockerEngineIdentity {
+    # Whether docker on Windows and docker inside the distro reach the same engine, from
+    # `docker info --format '{{.ID}}'` on each side. Returns the reason the WSL source is N/A,
+    # or $null when both name the same engine.
+    param($Windows, $Wsl)
+    if ($Windows.ExitCode -ne 0) { return "could not read the engine ID from docker on Windows (exit $($Windows.ExitCode))" }
+    if ($Wsl.ExitCode -ne 0) { return "could not read the engine ID from docker inside the distro (exit $($Wsl.ExitCode))" }
+    $windowsId = ([string]$Windows.StdOut).Trim()
+    $wslId = ([string]$Wsl.StdOut).Trim()
+    if (-not $windowsId -or -not $wslId) { return 'docker info printed no engine ID' }
+    if ($windowsId -ne $wslId) { return "docker inside the distro reaches a different engine than Docker Desktop on Windows (a docker context, DOCKER_HOST or a daemon of the distro's own); not substituted" }
+    return $null
+}
+
+function Get-ExistingResultFiles {
+    # Result files already in a directory. A run never writes into a directory that has any:
+    # runs.csv would mix two invocations' rows under the second one's environment.json.
+    param([string]$Dir)
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return @() }
+    return @(@('runs.csv', 'samples.csv', 'environment.json', 'report.md', 'run.log') | Where-Object { Test-Path -LiteralPath (Join-Path $Dir $_) })
+}
+
 function Get-CallFailure {
     # Why a timed call failed, or $null when it succeeded: the CLI exited 0, its wall time was
     # read, and, when the call ran a workload, the workload reported its own time.
@@ -272,7 +319,7 @@ function Test-HelpListsOption {
 # Docker Desktop setting names that describe the engine and its resources. Only these are
 # copied into environment.json: the settings file also holds proxy, registry and path settings,
 # and the names of integrated distros, which are not the benchmark's business and may be private.
-$DockerDesktopSettingPattern = '(?i)^(wslEngineEnabled|useVirtualizationFramework.*|.*vmm.*|memoryMiB|cpus|swapMiB|diskSizeMiB|.*[Ff]ileSharing.*Implementation.*|useResourceSaver|autoPauseTimeoutSeconds|kubernetesEnabled|enableIntegrationWithDefaultWslDistro)$'
+$DockerDesktopSettingPattern = '(?i)^(wslEngineEnabled|engineType.*|.*libkrun.*|useVirtualizationFramework.*|.*vmm.*|memoryMiB|cpus|swapMiB|diskSizeMiB|.*[Ff]ileSharing.*Implementation.*|useResourceSaver|autoPauseTimeoutSeconds|kubernetesEnabled|enableIntegrationWithDefaultWslDistro)$'
 
 function Select-DockerDesktopSettings {
     param([string]$SettingsJson)
@@ -294,12 +341,21 @@ function Get-DockerDesktopEngine {
     param([string]$SettingsJson)
     if (-not $SettingsJson) { return [ordered]@{ engine = 'unknown'; evidence = 'Docker Desktop settings file not found' } }
     try { $settings = $SettingsJson | ConvertFrom-Json } catch { return [ordered]@{ engine = 'unknown'; evidence = 'the Docker Desktop settings file is not valid JSON' } }
+    # An engine named by value (a key such as EngineTypeWindows with "docker-vmm") wins over
+    # the older boolean settings, which can stay behind after a switch.
+    $named = $settings.PSObject.Properties | Where-Object { $_.Name -match '(?i)^engine' -and $_.Value -is [string] -and $_.Value -match '(?i)vmm|wsl|hyper' } | Select-Object -First 1
+    if ($named) {
+        $engine = if ($named.Value -match '(?i)vmm') { 'vmm' } elseif ($named.Value -match '(?i)wsl') { 'wsl2' } else { 'hyperv' }
+        return [ordered]@{ engine = $engine; evidence = "$($named.Name)=$($named.Value)" }
+    }
     $vmm = $settings.PSObject.Properties | Where-Object { $_.Name -match '(?i)vmm' -and $_.Value -eq $true } | Select-Object -First 1
     if ($vmm) { return [ordered]@{ engine = 'vmm'; evidence = "$($vmm.Name)=true" } }
     $wslEngine = $settings.PSObject.Properties | Where-Object { $_.Name -eq 'wslEngineEnabled' } | Select-Object -First 1
     if ($wslEngine -and $wslEngine.Value -eq $true) { return [ordered]@{ engine = 'wsl2'; evidence = 'wslEngineEnabled=true' } }
     if ($wslEngine -and $wslEngine.Value -eq $false) { return [ordered]@{ engine = 'hyperv'; evidence = 'wslEngineEnabled=false' } }
-    return [ordered]@{ engine = 'unknown'; evidence = 'neither wslEngineEnabled nor a VMM setting is present' }
+    # Name the engine-like keys, so the report shows the representation this release uses.
+    $candidates = @($settings.PSObject.Properties | Where-Object { $_.Name -match '(?i)engine|vmm|krun|hyper' } | ForEach-Object { "$($_.Name)=$($_.Value)" })
+    return [ordered]@{ engine = 'unknown'; evidence = "neither an engine name, wslEngineEnabled nor a VMM setting is present$(if ($candidates) { ' (engine-like keys: ' + ($candidates -join ', ') + ')' })" }
 }
 
 function Get-MatrixSummary {
@@ -554,6 +610,25 @@ $script:PublishableRules = @(
     @{ kind = 'mac'; pattern = '(?<![\w:-])[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}(?![\w:-])'; replacement = '<mac>' }
 )
 
+function Edit-RegexMatches {
+    # Replaces each match of Pattern for which Decide returns true, and counts them. Decide is
+    # called here, in this scope, with the match and the original text.
+    param([string]$Text, [string]$Pattern, [scriptblock]$Decide, [string]$Replacement, [ref]$Count)
+    $builder = New-Object System.Text.StringBuilder
+    $last = 0
+    $replaced = 0
+    foreach ($m in [regex]::Matches($Text, $Pattern)) {
+        if (& $Decide $m $Text) {
+            [void]$builder.Append($Text, $last, $m.Index - $last).Append($Replacement)
+            $last = $m.Index + $m.Length
+            $replaced++
+        }
+    }
+    [void]$builder.Append($Text, $last, $Text.Length - $last)
+    $Count.Value = $replaced
+    return $builder.ToString()
+}
+
 function Invoke-PublishableScan {
     # Returns the sanitized text and how many replacements each kind made.
     param([string]$Text, [string[]]$Identifiers = @())
@@ -567,26 +642,26 @@ function Invoke-PublishableScan {
             $result = [regex]::Replace($result, $rule.pattern, $rule.replacement)
         }
     }
-    $current = $result
-    $result = [regex]::Replace($current, '(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\w]|\.\d)', {
-            param($m)
-            $octets = [int[]]@($m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value, $m.Groups[4].Value)
-            if (Test-IdentifyingIPv4 -Text $current -Index $m.Index -Length $m.Length -Octets $octets) { return '<ip>' }
-            return $m.Value
-        }.GetNewClosure())
-    $ipv4 = ([regex]::Matches($result, '<ip>').Count) - ([regex]::Matches($current, '<ip>').Count)
+    # Replaced match by match with a loop, not a scriptblock evaluator: a scriptblock passed to
+    # [regex]::Replace (or one made with GetNewClosure) resolves functions from another scope,
+    # and where the caller dot-sourced this file (as CI's pwsh steps do) the helper was not found.
+    $ipv4 = 0
+    $result = Edit-RegexMatches -Text $result -Pattern '(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\w]|\.\d)' -Decide {
+        param($m, $text)
+        $octets = [int[]]@($m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value, $m.Groups[4].Value)
+        Test-IdentifyingIPv4 -Text $text -Index $m.Index -Length $m.Length -Octets $octets
+    } -Replacement '<ip>' -Count ([ref]$ipv4)
     if ($ipv4 -gt 0) { $counts['ipv4'] = $ipv4 }
-    $beforeV6 = $result
-    $result = [regex]::Replace($result, '(?i)(?<![\w:.])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?![\w:])', {
-            param($m)
-            $value = $m.Value
-            $groups = $value.Split(':').Count
-            if (($value.Contains('::') -and $value -notin @('::', '::1')) -or $groups -ge 6) { return '<ip>' }
-            return $value
-        })
-    $ipv6 = ([regex]::Matches($result, '<ip>').Count) - ([regex]::Matches($beforeV6, '<ip>').Count)
+    $ipv6 = 0
+    $result = Edit-RegexMatches -Text $result -Pattern '(?i)(?<![\w:.])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?![\w:])' -Decide {
+        param($m, $text)
+        $value = $m.Value
+        ($value.Contains('::') -and $value -notin @('::', '::1')) -or $value.Split(':').Count -ge 6
+    } -Replacement '<ip>' -Count ([ref]$ipv6)
     if ($ipv6 -gt 0) { $counts['ipv6'] = $ipv6 }
-    foreach ($identifier in ($Identifiers | Where-Object { $_ -and $_.Length -ge 3 } | Select-Object -Unique)) {
+    # Longest first, so a user name inside a host name (jane in jane-pc) cannot leave part of
+    # the host name behind.
+    foreach ($identifier in ($Identifiers | Where-Object { $_ -and $_.Length -ge 3 } | Select-Object -Unique | Sort-Object -Property Length -Descending)) {
         $pattern = '(?i)(?<![A-Za-z0-9])' + [regex]::Escape($identifier) + '(?![A-Za-z0-9])'
         $hits = [regex]::Matches($result, $pattern).Count
         if ($hits -gt 0) {
@@ -595,6 +670,47 @@ function Invoke-PublishableScan {
         }
     }
     return [pscustomobject]@{ Text = $result; Findings = $counts }
+}
+
+function ConvertTo-PublishableJson {
+    # Sanitizes the string values of a JSON document and nothing else: keys, numbers, true,
+    # false and null are left as they are, so a host named FALSE cannot turn a boolean into
+    # <redacted> and break the file. A value whose sanitized form is no longer a valid JSON
+    # string is replaced as a whole.
+    param([string]$Json, [string[]]$Identifiers = @())
+    if (-not $Json) { return $Json }
+    $builder = New-Object System.Text.StringBuilder
+    $last = 0
+    foreach ($m in [regex]::Matches($Json, '"((?:[^"\\]|\\.)*)"(\s*:)?')) {
+        [void]$builder.Append($Json, $last, $m.Index - $last)
+        $last = $m.Index + $m.Length
+        if ($m.Groups[2].Success) { [void]$builder.Append($m.Value); continue }
+        $content = $m.Groups[1].Value
+        $clean = ConvertTo-PublishableText -Text (Get-SanitizedPath $content) -Identifiers $Identifiers
+        if ($clean -ne $content) {
+            $valid = $true
+            try { $null = ('"' + $clean + '"') | ConvertFrom-Json -ErrorAction Stop } catch { $valid = $false }
+            if (-not $valid) { $clean = '<redacted>' }
+        }
+        [void]$builder.Append('"').Append($clean).Append('"')
+    }
+    [void]$builder.Append($Json, $last, $Json.Length - $last)
+    return $builder.ToString()
+}
+
+function Find-PrivateContent {
+    # Find-PrivateText, except that a .json file is checked through its string values only
+    # (see ConvertTo-PublishableJson): the lines its sanitizing would change.
+    param([string]$Text, [bool]$IsJson, [string[]]$Identifiers = @())
+    if (-not $IsJson) { return @(Find-PrivateText -Text $Text -Identifiers $Identifiers) }
+    if (-not $Text) { return @() }
+    $before = $Text -split "\r?\n"
+    $after = (ConvertTo-PublishableJson -Json $Text -Identifiers $Identifiers) -split "\r?\n"
+    $found = @()
+    for ($i = 0; $i -lt $before.Count; $i++) {
+        if ($i -ge $after.Count -or $before[$i] -ne $after[$i]) { $found += [pscustomobject]@{ line = $i + 1; kinds = 'private value in a JSON string' } }
+    }
+    return $found
 }
 
 function ConvertTo-PublishableText {

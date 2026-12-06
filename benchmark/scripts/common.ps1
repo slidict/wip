@@ -156,11 +156,13 @@ function Assert-NoForeignDockerContainers {
 }
 
 function Stop-DockerDesktopInfra {
-    param([double]$TimeoutSec = 120)
+    # -OwnedContainerName: the one container the caller created; the backend matrix passes its
+    # own name. The default stays the older benchmark's container.
+    param([double]$TimeoutSec = 120, [string]$OwnedContainerName = 'wip-bench')
     # Checked every time, not just once up front: something other than this benchmark could
     # start a container between rounds. See Assert-NoForeignDockerContainers for why this
     # matters — it throws rather than silently force-killing someone else's container.
-    Assert-NoForeignDockerContainers
+    Assert-NoForeignDockerContainers -OwnedContainerName $OwnedContainerName
     # Ask nicely first (CloseMainWindow — Docker Desktop's own quit path stops containers
     # gracefully before tearing down the VM) and only escalate to a hard kill if it ignores
     # the request. A force-kill here bypasses container shutdown entirely, which can hard-kill
@@ -203,7 +205,10 @@ function Wait-WslDockerReady {
     param([string]$Distro, [double]$TimeoutSec = 30)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
-        $r = Invoke-TimedWsl -Distro $Distro -BashCommand 'docker info'
+        # Each probe is bounded by the time left, so a docker info that never answers ends the
+        # wait as not ready instead of stalling it; a prompt failure is retried.
+        $remaining = [math]::Max(1, $TimeoutSec - $sw.Elapsed.TotalSeconds)
+        $r = Invoke-TimedWsl -Distro $Distro -BashCommand 'docker info' -TimeoutSec $remaining
         if ($r.ExitCode -eq 0) { $sw.Stop(); return [pscustomobject]@{ Ready = $true; ElapsedMs = $sw.Elapsed.TotalMilliseconds } }
         Start-Sleep -Milliseconds 500
     }
@@ -257,8 +262,9 @@ function Assert-NoForeignWslcContainers {
 }
 
 function Stop-WslcInfra {
-    param([double]$TimeoutSec = 60)
-    Assert-NoForeignWslcContainers
+    # -OwnedContainerName as for Stop-DockerDesktopInfra.
+    param([double]$TimeoutSec = 60, [string]$OwnedContainerName = 'wip-bench')
+    Assert-NoForeignWslcContainers -OwnedContainerName $OwnedContainerName
     wslc system session terminate 2>$null | Out-Null
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $ok = $false
@@ -385,7 +391,11 @@ function Invoke-TimedProcess {
         # whenever its output is redirected rather than attached to a console, and the decoding
         # happens here: by the time the text is returned the bytes are gone and no caller can
         # undo a wrong guess. Unset for every other child, which all write the default.
-        [System.Text.Encoding]$StreamEncoding = $null
+        [System.Text.Encoding]$StreamEncoding = $null,
+        # 0 waits as long as the child runs. Otherwise the child is killed at the deadline and
+        # the result has TimedOut = $true and ExitCode = -1, so a hung child cannot stall a
+        # caller that has its own timeout.
+        [double]$TimeoutSec = 0
     )
     # Windows PowerShell 5.1 runs on .NET Framework, where ProcessStartInfo.ArgumentList is
     # present but left null (never auto-instantiated the way .NET Core does), so building it
@@ -410,17 +420,33 @@ function Invoke-TimedProcess {
     # stdout never returns. Read both streams concurrently instead.
     $stdoutTask = $p.StandardOutput.ReadToEndAsync()
     $stderrTask = $p.StandardError.ReadToEndAsync()
-    [System.Threading.Tasks.Task]::WaitAll(@($stdoutTask, $stderrTask))
-    $stdout = $stdoutTask.Result
-    $stderr = $stderrTask.Result
-    $p.WaitForExit()
+    $timedOut = $false
+    if ($TimeoutSec -gt 0) {
+        $deadlineMs = [int][math]::Min([int]::MaxValue, [math]::Ceiling($TimeoutSec * 1000))
+        if (-not $p.WaitForExit($deadlineMs)) {
+            $timedOut = $true
+            # The whole tree where the runtime can (.NET Core); the process itself on
+            # Windows PowerShell 5.1's .NET Framework, which has no tree overload.
+            try { $p.Kill($true) } catch { try { $p.Kill() } catch { } }
+            [void]$p.WaitForExit(5000)
+        }
+        # The streams close once the child (and anything holding its pipes) is gone; a
+        # grandchild that keeps them open is not waited for past a short grace period.
+        [void][System.Threading.Tasks.Task]::WaitAll(@($stdoutTask, $stderrTask), 5000)
+    } else {
+        [System.Threading.Tasks.Task]::WaitAll(@($stdoutTask, $stderrTask))
+        $p.WaitForExit()
+    }
+    $stdout = if ($stdoutTask.IsCompleted) { $stdoutTask.Result } else { '' }
+    $stderr = if ($stderrTask.IsCompleted) { $stderrTask.Result } else { '' }
     $sw.Stop()
 
     return [pscustomobject]@{
-        ExitCode  = $p.ExitCode
+        ExitCode  = $(if ($timedOut) { -1 } else { $p.ExitCode })
         ElapsedMs = $sw.Elapsed.TotalMilliseconds
         StdOut    = $stdout
-        StdErr    = $stderr
+        StdErr    = $(if ($timedOut) { "timed out after $TimeoutSec s. $stderr" } else { $stderr })
+        TimedOut  = $timedOut
     }
 }
 
@@ -437,20 +463,28 @@ function Get-WslArgumentList {
 function Invoke-TimedWsl {
     param(
         [string]$Distro,
-        [string]$BashCommand
+        [string]$BashCommand,
+        [double]$TimeoutSec = 0
     )
-    return Invoke-TimedProcess -FilePath (Get-WslLauncher) -ArgumentList (Get-WslArgumentList -Distro $Distro -BashCommand $BashCommand)
+    return Invoke-TimedProcess -FilePath (Get-WslLauncher) -ArgumentList (Get-WslArgumentList -Distro $Distro -BashCommand $BashCommand) -TimeoutSec $TimeoutSec
 }
 
 # Bash commands that time a CLI call inside the distro. Built with single-quoted PowerShell
 # strings, so nothing in them is expanded on the Windows side either; Test-BackendMatrix.ps1
 # runs them with a real bash. Arguments are quoted here; '{{SRC}}' must already be replaced.
 
+function Get-WslCdGuard {
+    # Enters the source directory or exits 97 before any timestamp is taken or any CLI runs:
+    # a CLI dispatched from another directory could exit 0 and report a meaningless time.
+    param([string]$Dir)
+    return 'cd ' + (ConvertTo-BashSingleQuoted $Dir) + ' || { echo ''cannot enter the source directory'' >&2; exit 97; }; '
+}
+
 function New-WslTimedCommand {
     # One call: prints WIPBENCH_ORIGIN_NS, the call's own duration, and exits with its code.
     param([string]$Dir, [string]$Cli, [string[]]$Arguments)
     $call = (@($Cli) + @($Arguments | ForEach-Object { ConvertTo-BashSingleQuoted $_ })) -join ' '
-    return 'cd ' + (ConvertTo-BashSingleQuoted $Dir) + ' && s=$(date +%s%N); ' + $call +
+    return (Get-WslCdGuard $Dir) + 's=$(date +%s%N); ' + $call +
         '; rc=$?; e=$(date +%s%N); echo; echo WIPBENCH_ORIGIN_NS=$((e-s)); exit $rc'
 }
 
@@ -459,7 +493,7 @@ function New-WslSpanCommand {
     # WIPBENCH_END_NS) on the distro's clock, so the set's span can be taken across calls.
     param([string]$Dir, [string]$Cli, [string[]]$Arguments)
     $call = (@($Cli) + @($Arguments | ForEach-Object { ConvertTo-BashSingleQuoted $_ })) -join ' '
-    return 'cd ' + (ConvertTo-BashSingleQuoted $Dir) + ' && s=$(date +%s%N); ' + $call +
+    return (Get-WslCdGuard $Dir) + 's=$(date +%s%N); ' + $call +
         '; rc=$?; e=$(date +%s%N); echo; echo WIPBENCH_START_NS=$s; echo WIPBENCH_END_NS=$e; exit $rc'
 }
 
@@ -471,7 +505,7 @@ function New-WslReadyCommand {
     $start = (@($Cli) + @($StartArguments | ForEach-Object { ConvertTo-BashSingleQuoted $_ })) -join ' '
     $ready = (@($Cli) + @($ReadyArguments | ForEach-Object { ConvertTo-BashSingleQuoted $_ })) -join ' '
     $timeoutNs = ([int64]($TimeoutSec * 1e9)).ToString([System.Globalization.CultureInfo]::InvariantCulture)
-    return 'cd ' + (ConvertTo-BashSingleQuoted $Dir) + ' && s=$(date +%s%N); ' + $start +
+    return (Get-WslCdGuard $Dir) + 's=$(date +%s%N); ' + $start +
         '; rc=$?; e=$(date +%s%N); echo; echo WIPBENCH_ORIGIN_NS=$((e-s)); ' +
         'if [ $rc -eq 0 ]; then while :; do if ' + $ready + ' >/dev/null 2>&1; then r=$(date +%s%N); echo WIPBENCH_READY_NS=$((r-s)); break; fi; ' +
         '[ $(($(date +%s%N)-s)) -ge ' + $timeoutNs + ' ] && break; sleep 0.1; done; fi; exit $rc'

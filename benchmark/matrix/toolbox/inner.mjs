@@ -11,7 +11,9 @@
 // are deliberately left outside it.
 //
 // Usage: node inner.mjs <workload> [runId] [cache]
-//   prepare                       generate the git repository and test suite, warm the package caches
+//   prepare                       generate the git repository and test suite (no network)
+//   seed-ruby | seed-node         populate the gem or npm cache the warm package installs use
+//                                 (network); separate, so a registry outage affects only them
 //   noop                          time nothing (container start + node start only)
 //   git-grep | git-worktree       git operations against /work/repo
 //   small-io | large-io           file I/O under /work/runs/<runId>
@@ -95,17 +97,26 @@ function prepare() {
       `import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { createHash } from 'node:crypto';\n${cases.join('\n')}\n`);
   }
 
-  // Warm caches for the `warm` package installs. Network is used here, untimed.
-  const seed = path.join(SEED);
-  fs.rmSync(seed, { recursive: true, force: true });
-  fs.mkdirSync(path.join(seed, 'ruby'), { recursive: true });
-  fs.copyFileSync(path.join(WORK, 'fixture', 'Gemfile'), path.join(seed, 'ruby', 'Gemfile'));
-  const bundleEnv = { ...process.env, BUNDLE_PATH: path.join(seed, 'ruby', 'bundle'), BUNDLE_USER_HOME: path.join(seed, 'ruby', 'home') };
-  run('bundle', ['install', '--quiet'], { cwd: path.join(seed, 'ruby'), env: bundleEnv });
-  run('bundle', ['cache', '--quiet'], { cwd: path.join(seed, 'ruby'), env: bundleEnv });
-  fs.mkdirSync(path.join(seed, 'node'), { recursive: true });
-  fs.copyFileSync(path.join(WORK, 'fixture', 'package.json'), path.join(seed, 'node', 'package.json'));
-  run('npm', ['install', '--no-audit', '--no-fund', '--silent', '--cache', path.join(seed, 'npm-cache')], { cwd: path.join(seed, 'node') });
+}
+
+// Warm caches for the `warm` package installs. Network is used here, untimed.
+function seedRuby() {
+  const dir = path.join(SEED, 'ruby');
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  fs.copyFileSync(path.join(WORK, 'fixture', 'Gemfile'), path.join(dir, 'Gemfile'));
+  const env = { ...process.env, BUNDLE_PATH: path.join(dir, 'bundle'), BUNDLE_USER_HOME: path.join(dir, 'home') };
+  run('bundle', ['install', '--quiet'], { cwd: dir, env });
+  run('bundle', ['cache', '--quiet'], { cwd: dir, env });
+}
+
+function seedNode() {
+  const dir = path.join(SEED, 'node');
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(path.join(SEED, 'npm-cache'), { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  fs.copyFileSync(path.join(WORK, 'fixture', 'package.json'), path.join(dir, 'package.json'));
+  run('npm', ['install', '--no-audit', '--no-fund', '--silent', '--cache', path.join(SEED, 'npm-cache')], { cwd: dir });
 }
 
 function smallIo(dir) {
@@ -184,6 +195,8 @@ function active(seconds, signal) {
 const [workload, runId, cache] = process.argv.slice(2);
 switch (workload) {
   case 'prepare': prepare(); break;
+  case 'seed-ruby': seedRuby(); break;
+  case 'seed-node': seedNode(); break;
   case 'noop': timed(() => {}); break;
   case 'git-grep': timed(() => git(['grep', '-c', 'WIPBENCH_NEEDLE'], REPO)); break;
   case 'git-worktree': {

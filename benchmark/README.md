@@ -73,7 +73,7 @@ medians of separate runs, not paired samples.
 - Same image: after building the toolbox, the preflight reads its image ID (`sha256:...`), and every backend runs that ID, not the tag. For `wip`, each source location gets a `wip.yml` generated from `matrix/wip.yml` with that ID as its image and `-BuildImage` as its build tag. If the ID cannot be read, the preflight fails and the backend is N/A.
 - Relative `-WindowsSourceDir` and `-OutDir` are resolved to absolute paths once, at start-up.
 - The end of a run stops the backend only when it was confirmed stopped at the start. A WSLC session count that cannot be read counts as running, so a session the harness did not start is never terminated at the end. (Cold runs and the resource baseline still terminate the session, which is why the harness refuses to run beside containers it did not create.)
-- Isolation: the harness refuses to run while the backend has containers it did not create, because the cold runs restart the backend. It creates one container at a time (`wip-bench-matrix`) and removes it after each use. A leftover one is removed before each start, before each backend stop (so before every cold run) and at the end; when it cannot be removed, the affected run fails with the reason, and a failure at the end is written to `run.log` and shown as a warning. It never prunes images, volumes or build caches.
+- Isolation: the harness refuses to run while the backend has containers it did not create, because the cold runs restart the backend. Only its own `wip-bench-matrix` counts as its own; the older benchmark's `wip-bench` container makes it refuse too. It creates one container at a time (`wip-bench-matrix`) and removes it after each use. A leftover one is removed before each start, before each backend stop (so before every cold run) and at the end; when it cannot be removed, the affected run fails with the reason, and a failure at the end is written to `run.log` and shown as a warning. It never prunes images, volumes or build caches.
 
 ### Running it by hand
 
@@ -96,7 +96,8 @@ disk space, or a package registry that cannot be reached. Rerun it after every s
 
 - Same machine, plugged in, same power plan for every backend; close other applications.
 - Leave Windows, WSL, and every tool at the same version for the whole session. If anything
-  updates in between, rerun the backends measured before it.
+  updates in between, rerun the backends measured before it, each into a new directory: a run
+  refuses an `-OutDir` that already holds results, and leaves those results unchanged.
 - Run a short check of the plumbing first:
 
   ```powershell
@@ -138,6 +139,10 @@ $out = ".\benchmark\results\matrix-$(Get-Date -Format 'yyyyMMdd')"
    version, and not every version or platform offers it; the check reads the setting and shows
    `backend docker-desktop-vmm` as `available` only when it is selected. Run it either way: when
    the engine is not available, the run records N/A with the reason, which belongs in the report.
+   The settings file's representation of the engine also changes between Docker Desktop
+   releases. The harness reads an engine named by value (such as `"EngineTypeWindows":
+   "docker-vmm"`) and boolean settings whose name contains `vmm`; when it recognises neither, the
+   reason lists the engine-like keys it found, so the representation can be added.
 
    ```powershell
    .\benchmark\scripts\Invoke-BackendMatrix.ps1 -Backend docker-desktop-vmm -OutDir "$out\docker-desktop-vmm"
@@ -153,9 +158,13 @@ Useful options: `-Scenarios` (any subset of the table above), `-Cache cold` or `
 `-Source windows` or `-Source wsl`, `-Concurrency` with `-Scenarios concurrent-test-run`,
 `-ResourceSampleSec` (default 30 s per phase), `-WslDistro`.
 
-The first run in each source location writes the fixture there (the git repository, the test
-files, and the warm package caches), untimed and once per backend. Delete
-`%TEMP%\wip-bench-matrix` and `~/wip-bench-matrix` in the distro afterwards to remove it.
+The first run in each source location writes the fixture there (the git repository and the test
+files), untimed and once per backend, and then seeds the warm package caches, each only when its
+scenario runs warm; a seed that fails (a registry outage, for example) makes only that
+scenario's warm runs N/A. The harness writes only into a source directory that does not exist,
+is empty, or holds its `.wipbench-owned` marker, so pointing `-WindowsSourceDir` or
+`-WslSourceDir` at a project never replaces its files. Delete `%TEMP%\wip-bench-matrix` and
+`~/wip-bench-matrix` in the distro afterwards to remove the fixture.
 
 #### 4. Build the report
 
@@ -215,7 +224,9 @@ A cell is N/A, with its reason in the `note` column and in the report, when:
 - a cold image build is requested but the CLI's own `build --help` does not list `--no-cache`;
 - the fixture could not be prepared in that location;
 - a warm-up failed, so the warm state was not reached: that scenario, source location and cache state only;
-- for the Docker Desktop backends from the WSL source, `docker` inside the distro does not reach the engine (the Windows source is still measured);
+- for the Docker Desktop backends from the WSL source, `docker` inside the distro does not reach the engine, or reaches a different engine than Docker Desktop on Windows (compared by `docker info` engine ID; a docker context, `DOCKER_HOST` or a daemon of the distro's own); the Windows source is still measured;
+- the source directory exists, is not empty and was not created by the harness;
+- a warm package cache could not be seeded: that package scenario's warm runs only;
 - the preflight (toolbox image build, base image pull, the check for containers the harness did not create) fails: every cell of that backend, with the reason.
 
 One unavailable source location never stops the other: each is prepared and checked on its

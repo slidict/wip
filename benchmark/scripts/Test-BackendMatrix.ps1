@@ -155,7 +155,9 @@ Remove-Item $csvZero -Force
 Assert-Near (Get-SpanMs -Starts @(1000, 1200, 1100) -Ends @(5000, 4000, 6000) -UnitsPerMs 10 -Expected 3) 500 'concurrent wall time runs from the first start to the last end'
 Assert-Equal (Get-SpanMs -Starts @(1000, 1200) -Ends @(5000, 4000) -UnitsPerMs 1 -Expected 3) $null 'a call without timestamps makes the wall time unknown, not shorter'
 Assert-Equal (Get-SpanMs -Starts @() -Ends @() -UnitsPerMs 1 -Expected 2) $null 'no timestamps, no wall time'
-Assert-Near (Get-SpanMs -Starts @(1.7e18, 1.7e18 + 5e6) -Ends @(1.7e18 + 2e9, 1.7e18 + 3e9) -UnitsPerMs 1e6 -Expected 2) 3000 'nanosecond timestamps from date +%s%N keep millisecond precision'
+# Parenthesised: in an array, the comma binds before +, so `1.7e18, 1.7e18 + 5e6` would be
+# `(1.7e18, 1.7e18) + 5e6`.
+Assert-Near (Get-SpanMs -Starts @(1.7e18, (1.7e18 + 5e6)) -Ends @((1.7e18 + 2e9), (1.7e18 + 3e9)) -UnitsPerMs 1e6 -Expected 2) 3000 'nanosecond timestamps from date +%s%N keep millisecond precision'
 
 # --- container lists -------------------------------------------------------------------------
 Assert-True (Test-MatrixContainerListed -Text '[{"Name":"wip-bench-matrix","State":"running"}]' -Name 'wip-bench-matrix') 'a wslc list names the container'
@@ -247,6 +249,11 @@ try {
         Assert-True ($environment.harness.windowsSourceDir -like 'default*' -and $environment.wslc.found -eq $false) 'locations are recorded as categories and CLIs as found or not, not as paths'
         Assert-True ($environment.PSObject.Properties.Name -contains 'isolation') 'whether the other backend was running is recorded'
         Assert-True ($environment.PSObject.Properties.Name -notcontains 'dockerDesktop' -and $environment.PSObject.Properties.Name -contains 'wslc') 'a wslc run records wslc, not Docker Desktop settings'
+        $runsBefore = Get-Content (Join-Path $out 'runs.csv') -Raw
+        $threw = $false
+        try { & (Join-Path $PSScriptRoot 'Invoke-BackendMatrix.ps1') -Backend wslc -OutDir $out -Runs 1 -Scenarios git-grep *> $null } catch { $threw = $_.Exception.Message -match 'already holds results' }
+        Assert-True $threw 'a run into a directory that holds results is refused'
+        Assert-Equal (Get-Content (Join-Path $out 'runs.csv') -Raw) $runsBefore 'the earlier results are left unchanged'
         if (Test-Path 'C:\Program Files\Docker\Docker\Docker Desktop.exe') {
             Write-Host 'SKIP: Docker Desktop N/A run (Docker Desktop is installed here)' -ForegroundColor Yellow
         } else {
@@ -302,6 +309,9 @@ try {
     $harnessAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Invoke-BackendMatrix.ps1'), [ref]$null, [ref]$null)
     $concurrentAst = $harnessAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-ConcurrentRun' }, $true)
     . ([scriptblock]::Create($concurrentAst.Extent.Text.Replace('$PSScriptRoot', "'$($PSScriptRoot.Replace("'", "''"))'")))
+    foreach ($helperName in @('Get-Tail', 'Format-CallFailure')) {
+        . ([scriptblock]::Create($harnessAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $helperName }, $true).Extent.Text))
+    }
     $script:concurrentResult = $null
     function Add-CallRow { param($SourceName, $Scenario, $Metric, $CacheState, $RunNumber, $Result, $ExpectInner, $Note) $script:concurrentResult = $Result }
     function Get-RunArguments { param([string[]]$Command) @('-NoProfile', '-NonInteractive', '-Command', "Start-Sleep -Milliseconds 300; 'WIPBENCH_INNER_MS=300'") }
@@ -330,7 +340,7 @@ $timed = New-WslTimedCommand -Dir '/w d' -Cli 'wslc.exe' -Arguments @('run', "it
 foreach ($literal in @('s=$(date +%s%N)', 'e=$(date +%s%N)', 'WIPBENCH_ORIGIN_NS=$((e-s))', 'exit $rc')) {
     Assert-True ($timed.Contains($literal)) "the timed command keeps '$literal' literal for bash"
 }
-Assert-True ($timed.StartsWith("cd '/w d' && ") -and $timed.Contains("wslc.exe 'run' 'it'\''s'")) 'the directory and arguments are single-quoted for bash'
+Assert-True ($timed.StartsWith("cd '/w d' || { echo 'cannot enter the source directory' >&2; exit 97; }; s=") -and $timed.Contains("wslc.exe 'run' 'it'\''s'")) 'the directory and arguments are single-quoted for bash'
 $span = New-WslSpanCommand -Dir '/w' -Cli 'docker' -Arguments @('run')
 Assert-True ($span.Contains('WIPBENCH_START_NS=$s') -and $span.Contains('WIPBENCH_END_NS=$e')) 'the span command keeps its timestamps literal'
 $readyCmd = New-WslReadyCommand -Dir '/w' -Cli 'wslc.exe' -StartArguments @('run', '-d') -ReadyArguments @('exec', 'c', 'true') -TimeoutSec 1.5
@@ -413,6 +423,7 @@ function Add-NaRows { param($Scenario, $SourceName, $Reason, $Caches) $script:na
 function Write-Log { param($Message) }
 function Remove-MatrixContainer { param($Why) }
 $Backend = 'wip'; $cliName = 'wip'; $containerName = 'wip-bench-matrix'; $ReadyTimeoutSec = 5; $Runs = 2; $Warmups = 1
+$script:SeedFailures = @{}
 
 # Item: a failed warm-up is that combination's N/A, and the call returns normally.
 $script:calls = New-Object System.Collections.Generic.List[int]
@@ -443,6 +454,156 @@ $script:rows.Clear()
 function Test-MatrixContainerPresent { param($Why) $false }
 $failure = Invoke-LifecycleRun -SourceName 'windows' -CacheState 'warm' -RunNumber 1 -InfraStartMs $null
 Assert-True ($null -eq $failure -and @($script:rows | Where-Object { $_.status -eq 'ok' }).Count -eq 3) 'container-remove is ok once the container is gone'
+
+# --- review findings: process deadlines, guards, JSON, ownership, engines ---------------------
+$self = (Get-Process -Id $PID).Path
+$r = Invoke-TimedProcess -FilePath $self -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 20') -TimeoutSec 1
+Assert-True ($r.TimedOut -and $r.ExitCode -eq -1 -and $r.ElapsedMs -lt 15000) "a child that outlives its deadline is killed and reported as timed out (after $([int]$r.ElapsedMs) ms)"
+$r = Invoke-TimedProcess -FilePath $self -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', "'out'; exit 3") -TimeoutSec 60
+Assert-True (-not $r.TimedOut -and $r.ExitCode -eq 3 -and $r.StdOut -match 'out') 'a child that finishes in time keeps its exit code and output'
+$script:probeTimeouts = New-Object System.Collections.Generic.List[double]
+function Invoke-TimedWsl { param($Distro, $BashCommand, $TimeoutSec) $script:probeTimeouts.Add($TimeoutSec); [pscustomobject]@{ ExitCode = 1; StdOut = ''; StdErr = '' } }
+$waited = Wait-WslDockerReady -Distro 'x' -TimeoutSec 1.5
+Assert-True (-not $waited.Ready -and $script:probeTimeouts.Count -ge 2) 'prompt probe failures are retried until the time is up'
+Assert-True (@($script:probeTimeouts | Where-Object { $_ -le 0 -or $_ -gt 1.5 }).Count -eq 0) 'each docker info probe is bounded by the time left'
+. (Join-Path $PSScriptRoot 'common.ps1')
+
+if ($IsLinux -and (Get-Command bash -ErrorAction SilentlyContinue)) {
+    $bashPath = (Get-Command bash).Source
+    $probeFile = Join-Path ([System.IO.Path]::GetTempPath()) ('wipbench-cd-' + [guid]::NewGuid().ToString('n'))
+    $r = Invoke-TimedProcess -FilePath $bashPath -ArgumentList @('-lc', (New-WslTimedCommand -Dir '/nonexistent-wipbench-dir' -Cli 'touch' -Arguments @($probeFile)))
+    Assert-True ($r.ExitCode -eq 97 -and $null -eq (Get-MarkerValue -Text $r.StdOut -Name 'WIPBENCH_ORIGIN_NS') -and -not (Test-Path $probeFile)) 'a missing source directory stops the command before the timestamp and the CLI'
+    $r = Invoke-TimedProcess -FilePath $bashPath -ArgumentList @('-lc', (New-WslSpanCommand -Dir '/nonexistent-wipbench-dir' -Cli 'touch' -Arguments @($probeFile)))
+    Assert-True ($r.ExitCode -eq 97 -and -not (Test-Path $probeFile)) 'the span command stops on a missing directory too'
+    $r = Invoke-TimedProcess -FilePath $bashPath -ArgumentList @('-lc', (New-WslReadyCommand -Dir '/nonexistent-wipbench-dir' -Cli 'touch' -StartArguments @($probeFile) -ReadyArguments @($probeFile) -TimeoutSec 1))
+    Assert-True ($r.ExitCode -eq 97 -and -not (Test-Path $probeFile)) 'the ready command stops on a missing directory too'
+
+    $claimRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wipbench-claim-' + [guid]::NewGuid().ToString('n'))
+    New-Item -ItemType Directory -Path (Join-Path $claimRoot 'project') | Out-Null
+    Set-Content -Path (Join-Path $claimRoot 'project/wip.yml') -Value 'mine'
+    $r = Invoke-TimedProcess -FilePath $bashPath -ArgumentList @('-lc', (New-WslClaimCommand -Dir (Join-Path $claimRoot 'project')))
+    Assert-True ($r.ExitCode -eq 98 -and (Get-Content (Join-Path $claimRoot 'project/wip.yml') -Raw) -match 'mine' -and -not (Test-Path (Join-Path $claimRoot "project/$MatrixOwnerMarker"))) 'an existing project directory in WSL is refused and left untouched'
+    $r = Invoke-TimedProcess -FilePath $bashPath -ArgumentList @('-lc', (New-WslClaimCommand -Dir (Join-Path $claimRoot 'new dir')))
+    Assert-True ($r.ExitCode -eq 0 -and (Test-Path (Join-Path $claimRoot "new dir/$MatrixOwnerMarker"))) 'a new WSL directory is created and marked'
+    $r = Invoke-TimedProcess -FilePath $bashPath -ArgumentList @('-lc', (New-WslClaimCommand -Dir (Join-Path $claimRoot 'new dir')))
+    Assert-Equal $r.ExitCode 0 'a marked WSL directory is reused'
+    Remove-Item -LiteralPath $claimRoot -Recurse -Force
+}
+
+$sourceRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wipbench-source-' + [guid]::NewGuid().ToString('n'))
+try {
+    Assert-Equal (Get-SourceDirRefusal -Path (Join-Path $sourceRoot 'new')) $null 'a Windows source directory that does not exist may be created'
+    New-Item -ItemType Directory -Path (Join-Path $sourceRoot 'empty') | Out-Null
+    Assert-Equal (Get-SourceDirRefusal -Path (Join-Path $sourceRoot 'empty')) $null 'an empty Windows source directory may be used'
+    New-Item -ItemType Directory -Path (Join-Path $sourceRoot 'project/fixture') -Force | Out-Null
+    Assert-True ((Get-SourceDirRefusal -Path (Join-Path $sourceRoot 'project')) -match 'not created by this harness') 'an existing project directory is refused'
+    Set-Content -Path (Join-Path $sourceRoot "project/$MatrixOwnerMarker") -Value 'x'
+    Assert-Equal (Get-SourceDirRefusal -Path (Join-Path $sourceRoot 'project')) $null 'a directory the harness marked may be reused'
+
+    Assert-Equal @(Get-ExistingResultFiles -Dir (Join-Path $sourceRoot 'empty')).Count 0 'an empty result directory may be used'
+    Set-Content -Path (Join-Path $sourceRoot 'empty/runs.csv') -Value 'x'
+    Assert-Equal ((Get-ExistingResultFiles -Dir (Join-Path $sourceRoot 'empty')) -join ',') 'runs.csv' 'earlier results are found'
+
+    # The publication check fails when a file cannot be read.
+    $unreadable = Join-Path $sourceRoot 'unreadable'
+    New-Item -ItemType Directory -Path $unreadable | Out-Null
+    Set-Content -Path (Join-Path $unreadable 'clean.md') -Value 'nothing private'
+    $linked = $true
+    try { New-Item -ItemType SymbolicLink -Path (Join-Path $unreadable 'gone.json') -Target (Join-Path $sourceRoot 'missing.json') -ErrorAction Stop | Out-Null } catch { $linked = $false }
+    if ($linked) {
+        $output = & (Join-Path $PSScriptRoot 'Protect-MatrixResults.ps1') -ResultDir $unreadable -Check -Identifiers @('nobody-here') *>&1 | Out-String
+        Assert-Equal $LASTEXITCODE 1 'the publication check fails when a result file cannot be read'
+        Assert-True ($output -match 'not processed: .*gone\.json' -and $output -notmatch 'no private pattern found') 'it names the file it could not read and does not report the results as clean'
+    } else {
+        Write-Host 'SKIP: unreadable-file check (symbolic links cannot be created here)' -ForegroundColor Yellow
+    }
+
+    # The report stops when a result file cannot be read.
+    $badRun = Join-Path $sourceRoot 'bad-run'
+    New-Item -ItemType Directory -Path $badRun | Out-Null
+    New-MatrixRow @{ backend = 'wslc'; source = 'windows'; scenario = 'git-grep'; metric = 'git-grep'; cache = 'warm'; run = 1; status = 'ok'; wall_ms = 10 } | Export-Csv -Path (Join-Path $badRun 'runs.csv') -NoTypeInformation -Encoding utf8
+    Set-Content -Path (Join-Path $badRun 'environment.json') -Value '{ not json'
+    $reportFile = Join-Path $sourceRoot 'report.md'
+    $threw = $false
+    try { & (Join-Path $PSScriptRoot 'New-MatrixReport.ps1') -ResultDir $badRun -OutFile $reportFile *> $null } catch { $threw = $true }
+    Assert-True ($threw -and -not (Test-Path $reportFile)) 'an unreadable result file stops the report instead of leaving that directory out'
+} finally {
+    Remove-Item -LiteralPath $sourceRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+$json = [ordered]@{ ok = $false; none = $null; on = $true; count = 3; note = 'built on FALSE-PC by false'; 'FALSE-PC' = 'key kept'; list = @('false', 'C:\Users\jane\x') } | ConvertTo-Json -Depth 4
+$cleanJson = ConvertTo-PublishableJson -Json $json -Identifiers @('false', 'FALSE-PC', 'null', 'true')
+$parsedJson = $cleanJson | ConvertFrom-Json
+Assert-True ($parsedJson.ok -eq $false -and $null -eq $parsedJson.none -and $parsedJson.on -eq $true -and $parsedJson.count -eq 3) 'booleans, nulls and numbers survive identifiers that spell them'
+Assert-Equal $parsedJson.note 'built on <redacted> by <redacted>' 'identifiers in string values are redacted'
+Assert-True ($parsedJson.PSObject.Properties.Name -contains 'FALSE-PC') 'keys are left as they are'
+Assert-True ($parsedJson.list[0] -eq '<redacted>' -and $parsedJson.list[1] -match '^<path>' -and $parsedJson.list[1] -notmatch 'jane|Users') 'string values inside arrays are sanitized'
+Assert-Equal @(Find-PrivateContent -Text $cleanJson -IsJson $true -Identifiers @('false', 'FALSE-PC')).Count 0 'the JSON check does not flag the literal false'
+Assert-True (@(Find-PrivateContent -Text $json -IsJson $true -Identifiers @('FALSE-PC')).Count -gt 0) 'the JSON check still flags a private string value'
+
+$sameEngine = Compare-DockerEngineIdentity -Windows ([pscustomobject]@{ ExitCode = 0; StdOut = "ABCD:1234`n" }) -Wsl ([pscustomobject]@{ ExitCode = 0; StdOut = 'ABCD:1234' })
+Assert-Equal $sameEngine $null 'the same engine ID on both sides passes'
+Assert-True ((Compare-DockerEngineIdentity -Windows ([pscustomobject]@{ ExitCode = 0; StdOut = 'A' }) -Wsl ([pscustomobject]@{ ExitCode = 0; StdOut = 'B' })) -match 'different engine') 'a different engine inside the distro makes the WSL source N/A'
+Assert-True ((Compare-DockerEngineIdentity -Windows ([pscustomobject]@{ ExitCode = 0; StdOut = 'A' }) -Wsl ([pscustomobject]@{ ExitCode = 1; StdOut = '' })) -match 'inside the distro') 'an unreadable engine ID is N/A too'
+
+Assert-Equal (Get-DockerDesktopEngine '{"EngineTypeWindows": "docker-vmm", "wslEngineEnabled": true}').engine 'vmm' 'an engine named by value wins over a stale wslEngineEnabled'
+Assert-Equal (Get-DockerDesktopEngine '{"EngineTypeWindows": "wsl2"}').engine 'wsl2' 'the WSL 2 engine named by value is read'
+$unknownEngine = Get-DockerDesktopEngine '{"UseLibkrun": true}'
+Assert-True ($unknownEngine.engine -eq 'unknown' -and $unknownEngine.evidence -match 'UseLibkrun=True') 'an unrecognised representation is reported as unknown, naming the engine-like keys it saw'
+
+# The WSLC guard exempts only the matrix's own container.
+$script:wslcLines = @('ID  NAME', 'abc wip-bench')
+function wslc { $global:LASTEXITCODE = 0; $script:wslcLines }
+$threw = $false
+try { Assert-NoForeignWslcContainers -OwnedContainerName 'wip-bench-matrix' } catch { $threw = $true }
+Assert-True $threw 'the older benchmark''s wip-bench container is foreign to the matrix'
+$script:wslcLines = @('ID  NAME', 'abc wip-bench-matrix')
+$threw = $false
+try { Assert-NoForeignWslcContainers -OwnedContainerName 'wip-bench-matrix' } catch { $threw = $true }
+Assert-True (-not $threw) 'the matrix''s own container passes the guard'
+Remove-Item function:wslc
+$guardCalls = @($script:matrixHarnessAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in @('Stop-WslcInfra', 'Stop-DockerDesktopInfra', 'Assert-NoForeignWslcContainers', 'Assert-NoForeignDockerContainers') }, $true))
+Assert-True ($guardCalls.Count -ge 4 -and @($guardCalls | Where-Object { $_.Extent.Text -notmatch '-OwnedContainerName \$containerName' }).Count -eq 0) 'every reset guard in the harness names the matrix''s own container'
+
+# wslc builds from inside the context with '.'.
+. (Get-HarnessFunction 'Get-BuildArguments'); . (Get-HarnessFunction 'Get-BuildSubDir')
+$Backend = 'wslc'
+Assert-True ((Get-BuildArguments -NoCache $true)[-1] -eq '.' -and (Get-BuildSubDir) -eq 'fixture/build') 'the wslc image build runs inside its context and passes .'
+$preflight = $script:matrixHarnessAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Preflight' }, $true).Extent.Text
+Assert-True ($preflight -match "@\('build', '-t', \`$ToolboxImage, '\.'\) -WorkingDirectory \(Join-Path \`$matrixDir 'toolbox'\)") 'the wslc toolbox build runs inside its context and passes .'
+$Backend = 'wip'
+
+# Source setup that throws is that source's N/A.
+. (Get-HarnessFunction 'Get-SourceReadiness')
+function Initialize-Source { param($SourceName) throw 'cannot convert the fixture path' }
+Assert-Equal (Get-SourceReadiness 'wsl') 'source setup failed: cannot convert the fixture path' 'a throwing source setup becomes that source''s N/A reason'
+
+# A failed package seed is N/A for that scenario's warm runs only.
+$script:SeedFailures = @{ 'windows|npm-install' = 'seeding the warm package cache failed (exit 1): registry down' }
+$script:rows.Clear(); $script:naRows.Clear()
+function Invoke-BackendCall { param($SourceName, $Arguments) [pscustomobject]@{ ExitCode = 0; WallMs = 3; OriginLaunchMs = $null; StdOut = 'WIPBENCH_INNER_MS=2'; StdErr = '' } }
+function Get-RunArguments { param([string[]]$Command) $Command }
+Invoke-MatrixCombination -Scenario 'npm-install' -SourceName 'windows' -CacheState 'warm'
+Assert-True ($script:naRows.Count -eq 1 -and $script:naRows[0].reason -match 'registry down' -and $script:rows.Count -eq 0) 'a failed seed makes that scenario''s warm runs N/A'
+Invoke-MatrixCombination -Scenario 'npm-install' -SourceName 'windows' -CacheState 'cold'
+Assert-True ($script:rows.Count -eq $Runs) 'its cold runs, which need no seed, still run'
+Invoke-MatrixCombination -Scenario 'git-grep' -SourceName 'windows' -CacheState 'warm'
+Assert-True ($script:naRows.Count -eq 1 -and $script:rows.Count -eq 2 * $Runs) 'other scenarios are not affected'
+$script:SeedFailures = @{}
+
+# prepare needs no network: it builds the repository and tests, and seeds nothing.
+if ((Get-Command node -ErrorAction SilentlyContinue) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ('wipbench-work-' + [guid]::NewGuid().ToString('n'))
+    New-Item -ItemType Directory -Path $work | Out-Null
+    $env:WIPBENCH_WORK = $work; $env:WIPBENCH_REPO_FILES = '20'; $env:WIPBENCH_TEST_FILES = '2'
+    try {
+        node (Join-Path $PSScriptRoot '..\matrix\toolbox\inner.mjs') prepare 2>&1 | Out-Null
+        Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $work 'repo/.git')) -and (Test-Path (Join-Path $work 'tests/t1.test.mjs')) -and -not (Test-Path (Join-Path $work 'seed'))) 'prepare builds the repository and tests without seeding package caches'
+    } finally {
+        Remove-Item Env:WIPBENCH_WORK, Env:WIPBENCH_REPO_FILES, Env:WIPBENCH_TEST_FILES -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
 # --- script validation (what CI can check without a backend) ---------------------------------
 foreach ($script in (Get-ChildItem -Path $PSScriptRoot -Filter '*.ps1')) {

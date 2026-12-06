@@ -61,12 +61,19 @@ $OutDir = Resolve-MatrixPath $OutDir
 # image ID, which wslc, wip and docker all receive, so they cannot run different images.
 $script:ToolboxRef = $ToolboxImage
 $script:WipYmlText = $null
+# "<source>|<scenario>" -> why that warm package cache could not be seeded.
+$script:SeedFailures = @{}
 
 $known = @($MatrixScenarioCaches.Keys) + 'resources'
 $unknown = @($Scenarios | Where-Object { $_ -notin $known })
 if ($unknown.Count -gt 0) { throw "Unknown scenario(s): $($unknown -join ', '). Known: $($known -join ', ')." }
 
 $matrixDir = (Resolve-Path (Join-Path $PSScriptRoot '..\matrix')).Path
+# One invocation per directory: rows appended to an earlier run's runs.csv would be reported
+# under this run's environment.json. Checked before anything is written, so earlier results
+# stay as they were.
+$existing = @(Get-ExistingResultFiles -Dir $OutDir)
+if ($existing.Count -gt 0) { throw "-OutDir already holds results ($($existing -join ', ')). Use a new directory for each run; existing results are left unchanged." }
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
 $runsCsv = Join-Path $OutDir 'runs.csv'
 $samplesCsv = Join-Path $OutDir 'samples.csv'
@@ -213,14 +220,17 @@ function Invoke-BackendCall {
     # source the call is made inside the distro and timed there, so wall time excludes the WSL
     # launcher; the launcher-inclusive time is kept as OriginLaunchMs. '{{SRC}}' in an argument
     # becomes the source location's absolute path.
-    param([string]$SourceName, [string[]]$Arguments)
+    # -SubDir runs the call in a directory below the source location.
+    param([string]$SourceName, [string[]]$Arguments, [string]$SubDir = '')
     $dir = Get-SourceDir $SourceName
+    $runDir = $dir
+    if ($SubDir) { $runDir = $(if ($SourceName -eq 'windows') { Join-Path $dir $SubDir } else { "$dir/$SubDir" }) }
     if ($SourceName -eq 'windows') {
         $resolved = @($Arguments | ForEach-Object { $_.Replace('{{SRC}}', $dir) })
-        $r = Invoke-TimedProcess -FilePath (Get-CliPath $cliName) -ArgumentList $resolved -WorkingDirectory $dir
+        $r = Invoke-TimedProcess -FilePath (Get-CliPath $cliName) -ArgumentList $resolved -WorkingDirectory $runDir
         return [pscustomobject]@{ ExitCode = $r.ExitCode; WallMs = $r.ElapsedMs; OriginLaunchMs = $null; StdOut = $r.StdOut; StdErr = $r.StdErr }
     }
-    $bash = New-WslTimedCommand -Dir $dir -Cli $wslCliName -Arguments @($Arguments | ForEach-Object { $_.Replace('{{SRC}}', $dir) })
+    $bash = New-WslTimedCommand -Dir $runDir -Cli $wslCliName -Arguments @($Arguments | ForEach-Object { $_.Replace('{{SRC}}', $dir) })
     $r = Invoke-TimedWsl -Distro $WslDistro -BashCommand $bash
     $originNs = Get-MarkerValue -Text $r.StdOut -Name 'WIPBENCH_ORIGIN_NS'
     $wall = if ($null -ne $originNs) { $originNs / 1e6 } else { $null }
@@ -266,11 +276,19 @@ function Get-LifecycleArguments {
 }
 
 function Get-BuildArguments {
+    # wslc builds from inside the context with '.', as the toolbox build does; Docker takes
+    # the relative context path.
     param([bool]$NoCache)
     $flag = @()
     if ($NoCache) { $flag = @('--no-cache') }
     if ($Backend -eq 'wip') { return @('build') + $flag }
+    if ($Backend -eq 'wslc') { return @('build') + $flag + @('-t', $BuildImage, '.') }
     return @('build') + $flag + @('-t', $BuildImage, 'fixture/build')
+}
+
+function Get-BuildSubDir {
+    if ($Backend -eq 'wslc') { return 'fixture/build' }
+    return ''
 }
 
 function Get-EngineCliPath {
@@ -333,8 +351,10 @@ function Stop-BackendInfra {
     # Our own container goes first: Docker Desktop's stop refuses while a container it did not
     # create is running, and a leftover wip-bench-matrix is not one it recognises.
     Remove-MatrixContainer -Why 'before stopping the backend'
-    if ($isDocker) { return Stop-DockerDesktopInfra }
-    return Stop-WslcInfra
+    # The guards that refuse to reset a backend beside other containers exempt only this
+    # harness's own container, not the older benchmark's wip-bench.
+    if ($isDocker) { return Stop-DockerDesktopInfra -OwnedContainerName $containerName }
+    return Stop-WslcInfra -OwnedContainerName $containerName
 }
 
 function Test-BackendRunning {
@@ -463,7 +483,9 @@ function New-MatrixEnvironment {
             }
         }
     }
-    (Protect-Output ($environment | ConvertTo-Json -Depth 8)) | Out-File -FilePath $environmentPath -Encoding utf8
+    # String values only: sanitizing the whole text could turn true, false or null into a
+    # placeholder when an identifier matches one (see ConvertTo-PublishableJson).
+    (ConvertTo-PublishableJson -Json ($environment | ConvertTo-Json -Depth 8) -Identifiers $script:Identifiers) | Out-File -FilePath $environmentPath -Encoding utf8
 }
 
 function Get-WslVersionField {
@@ -522,11 +544,13 @@ function Invoke-Preflight {
     }
     $infra = Start-WslcInfra
     if (-not $infra.Ready) { throw 'WSLC did not become ready for the preflight.' }
-    Assert-NoForeignWslcContainers -OwnedContainerName 'wip-bench'
+    Assert-NoForeignWslcContainers -OwnedContainerName $containerName
     $nodeBase = (Select-String -Path (Join-Path $matrixDir 'fixture\build\Dockerfile') -Pattern '^FROM\s+(\S+)').Matches[0].Groups[1].Value
     $pull = Invoke-TimedProcess -FilePath (Get-CliPath 'wslc') -ArgumentList @('pull', $nodeBase)
     if ($pull.ExitCode -ne 0) { throw "preflight: wslc pull $nodeBase failed: $(Get-Tail $pull.StdErr)" }
-    $build = Invoke-TimedProcess -FilePath (Get-CliPath 'wslc') -ArgumentList @('build', '-t', $ToolboxImage, (Join-Path $matrixDir 'toolbox'))
+    # From inside the context, passing '.': wslc build crashes on an absolute context path
+    # (wip itself works around it the same way; see CliContext.cs).
+    $build = Invoke-TimedProcess -FilePath (Get-CliPath 'wslc') -ArgumentList @('build', '-t', $ToolboxImage, '.') -WorkingDirectory (Join-Path $matrixDir 'toolbox')
     if ($build.ExitCode -ne 0) { throw "preflight: wslc build of the toolbox failed: $(Get-Tail $build.StdErr)" }
     Set-ToolboxRef -Inspect @('inspect', '--type', 'image', '--format', 'json', $ToolboxImage)
 }
@@ -553,8 +577,12 @@ function Initialize-Source {
     param([string]$SourceName)
     $token = [guid]::NewGuid().ToString('n')
     if ($SourceName -eq 'windows') {
+        # Never replace files in a directory this harness did not create; see Get-SourceDirRefusal.
+        $refusal = Get-SourceDirRefusal -Path $WindowsSourceDir
+        if ($refusal) { return $refusal }
         try {
             New-Item -ItemType Directory -Path $WindowsSourceDir -Force -ErrorAction Stop | Out-Null
+            Set-Content -Path (Join-Path $WindowsSourceDir $MatrixOwnerMarker) -Value 'created by Invoke-BackendMatrix.ps1' -Encoding ascii -ErrorAction Stop
             Remove-Item -Path (Join-Path $WindowsSourceDir 'fixture') -Recurse -Force -ErrorAction SilentlyContinue
             Copy-Item -Path (Join-Path $matrixDir 'fixture') -Destination (Join-Path $WindowsSourceDir 'fixture') -Recurse -ErrorAction Stop
             # UTF-8 without a byte order mark, which Windows PowerShell 5.1's Set-Content would add.
@@ -568,8 +596,9 @@ function Initialize-Source {
         $generated = Join-Path ([System.IO.Path]::GetTempPath()) ('wipbench-wip-' + [guid]::NewGuid().ToString('n') + '.yml')
         [System.IO.File]::WriteAllText($generated, $script:WipYmlText, (New-Object System.Text.UTF8Encoding($false)))
         $wipYml = ConvertTo-BashSingleQuoted (ConvertTo-WslPath $generated)
-        $copy = Invoke-TimedWsl -Distro $WslDistro -BashCommand "mkdir -p $dir && rm -rf $dir/fixture && cp -r $fixture $dir/fixture && cp $wipYml $dir/wip.yml && printf %s $token > $dir/.wipbench-sentinel"
+        $copy = Invoke-TimedWsl -Distro $WslDistro -BashCommand ((New-WslClaimCommand -Dir $script:wslSourceAbs) + " && rm -rf $dir/fixture && cp -r $fixture $dir/fixture && cp $wipYml $dir/wip.yml && printf %s $token > $dir/.wipbench-sentinel")
         Remove-Item -Path $generated -Force -ErrorAction SilentlyContinue
+        if ($copy.ExitCode -eq 98) { return "the WSL source directory is not empty and was not created by this harness (no $MatrixOwnerMarker); choose a new or empty -WslSourceDir" }
         if ($copy.ExitCode -ne 0) { return "could not copy the fixture into the WSL source location: $(Get-Tail $copy.StdErr)" }
         if (-not $isDocker) {
             $probe = Invoke-TimedWsl -Distro $WslDistro -BashCommand "command -v $wslCliName"
@@ -578,16 +607,43 @@ function Initialize-Source {
             $probe = Invoke-TimedWsl -Distro $WslDistro -BashCommand 'command -v docker'
             if ($probe.ExitCode -ne 0) { return "docker is not available inside $WslDistro (Docker Desktop's WSL integration is off for this distro)" }
             if (-not (Wait-WslDockerReady -Distro $WslDistro).Ready) { return "docker inside $WslDistro does not reach Docker Desktop's engine (check the WSL integration for this distro)" }
+            # The same engine from both sides: a docker context, DOCKER_HOST or a daemon of the
+            # distro's own would otherwise be measured under Docker Desktop's name.
+            $windowsEngine = Invoke-TimedProcess -FilePath (Get-CliPath 'docker') -ArgumentList @('info', '--format', '{{.ID}}') -TimeoutSec 60
+            $wslEngine = Invoke-TimedWsl -Distro $WslDistro -BashCommand "docker info --format '{{.ID}}'" -TimeoutSec 60
+            $engineWhy = Compare-DockerEngineIdentity -Windows $windowsEngine -Wsl $wslEngine
+            if ($engineWhy) { return $engineWhy }
         }
     }
     $seen = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-RunArguments @('cat', '/work/.wipbench-sentinel'))
     if ($seen.ExitCode -ne 0 -or -not ($seen.StdOut -match [regex]::Escape($token))) {
         return "the backend did not see the source location through its bind mount (sentinel not found; exit $($seen.ExitCode): $(Get-Tail ($seen.StdErr + ' ' + $seen.StdOut))). Not substituted"
     }
-    Write-Log "preparing the fixture in the $SourceName source location (untimed; downloads gems and npm packages once)"
+    Write-Log "preparing the fixture in the $SourceName source location (untimed)"
     $prepare = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-RunArguments @('node', '/opt/wipbench/inner.mjs', 'prepare'))
     if ($prepare.ExitCode -ne 0) { return "fixture preparation failed (exit $($prepare.ExitCode)): $(Get-Tail $prepare.StdErr)" }
+    # Package caches only for the warm package installs that will run, each on its own: a
+    # registry outage makes only that scenario's warm runs N/A (Invoke-MatrixCombination).
+    if ($Cache -contains 'warm') {
+        foreach ($seed in @(@{ scenario = 'bundle-install'; workload = 'seed-ruby' }, @{ scenario = 'npm-install'; workload = 'seed-node' })) {
+            if ($Scenarios -notcontains $seed.scenario) { continue }
+            Write-Log "seeding the $($seed.scenario) warm cache in the $SourceName source location (untimed; downloads once)"
+            $seeded = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-RunArguments @('node', '/opt/wipbench/inner.mjs', $seed.workload))
+            if ($seeded.ExitCode -ne 0) {
+                $script:SeedFailures["$SourceName|$($seed.scenario)"] = "seeding the warm package cache failed (exit $($seeded.ExitCode)): $(Get-Tail $seeded.StdErr)"
+                Write-Log "$($seed.scenario) warm in $SourceName is N/A: $($script:SeedFailures["$SourceName|$($seed.scenario)"])"
+            }
+        }
+    }
     return $null
+}
+
+function Get-SourceReadiness {
+    # Initialize-Source, with anything it throws turned into that source location's N/A
+    # reason, so one location's setup never stops the other.
+    param([string]$SourceName)
+    try { return (Initialize-Source $SourceName) }
+    catch { return "source setup failed: $($_.Exception.Message)" }
 }
 
 # --- one timed run ---------------------------------------------------------------------------
@@ -768,7 +824,7 @@ function Invoke-ScenarioRun {
         }
         'container-lifecycle' { return (Invoke-LifecycleRun -SourceName $SourceName -CacheState $CacheState -RunNumber $RunNumber -InfraStartMs $infraMs -Record $Record) }
         'image-build' {
-            $r = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-BuildArguments -NoCache ($CacheState -eq 'cold'))
+            $r = Invoke-BackendCall -SourceName $SourceName -Arguments (Get-BuildArguments -NoCache ($CacheState -eq 'cold')) -SubDir (Get-BuildSubDir)
             if ($Record) { Add-CallRow -SourceName $SourceName -Scenario $Scenario -Metric $Scenario -CacheState $CacheState -RunNumber $RunNumber -Result $r -ExpectInner $false }
             return (Format-CallFailure -Result $r -ExpectInner $false)
         }
@@ -794,6 +850,11 @@ function Invoke-MatrixCombination {
     # other combinations.
     param([string]$Scenario, [string]$SourceName, [string]$CacheState)
     Write-Log "=== $Scenario source=$SourceName cache=$CacheState ==="
+    $seedFailure = $script:SeedFailures["$SourceName|$Scenario"]
+    if ($CacheState -eq 'warm' -and $seedFailure) {
+        Add-NaRows -Scenario $Scenario -SourceName $SourceName -Reason $seedFailure -Caches @($CacheState)
+        return
+    }
     if ($CacheState -ne 'cold') {
         $warmupFailure = $null
         for ($w = 1; $w -le $Warmups -and -not $warmupFailure; $w++) {
@@ -936,7 +997,7 @@ try {
 
     $readySources = @()
     foreach ($sourceName in $Source) {
-        $why = Initialize-Source $sourceName
+        $why = Get-SourceReadiness $sourceName
         if ($why) {
             Write-Log "source $sourceName is N/A: $why"
             foreach ($scenario in $Scenarios) { if ($scenario -ne 'resources') { Add-NaRows -Scenario $scenario -SourceName $sourceName -Reason $why } }
@@ -993,7 +1054,7 @@ try {
         # The same check Protect-MatrixResults.ps1 -Check runs before publishing.
         $leftovers = 0
         foreach ($file in (Get-ChildItem -Path $OutDir -File)) {
-            $leftovers += @(Find-PrivateText -Text (Get-Content -Path $file.FullName -Raw) -Identifiers $script:Identifiers).Count
+            $leftovers += @(Find-PrivateContent -Text (Get-Content -Path $file.FullName -Raw) -IsJson ($file.Extension -eq '.json') -Identifiers $script:Identifiers).Count
         }
         Write-Log "publishable check: $leftovers line(s) still match a private pattern$(if ($leftovers) { '; run Protect-MatrixResults.ps1 before publishing' })"
     }

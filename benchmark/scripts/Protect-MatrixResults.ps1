@@ -36,37 +36,61 @@ param(
 if (-not $PSBoundParameters.ContainsKey('Identifiers')) { $Identifiers = Get-LocalIdentifiers }
 $extensions = @('.csv', '.json', '.md', '.log', '.txt')
 
-$files = foreach ($dir in $ResultDir) {
-    if (-not (Test-Path $dir -PathType Container)) { throw "Not a directory: $dir" }
-    Get-ChildItem -Path $dir -File -Recurse | Where-Object { $_.Extension -in $extensions }
+# Every enumeration, read and write is checked: a file that cannot be processed makes the
+# check incomplete, and an incomplete check never reports the results as clean.
+$unprocessed = New-Object System.Collections.Generic.List[string]
+$files = New-Object System.Collections.Generic.List[object]
+foreach ($dir in $ResultDir) {
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { $unprocessed.Add("${dir}: not a directory"); continue }
+    $listErrors = $null
+    $listed = @(Get-ChildItem -LiteralPath $dir -File -Recurse -ErrorAction SilentlyContinue -ErrorVariable listErrors)
+    foreach ($e in @($listErrors)) { $unprocessed.Add("$($e.TargetObject): could not be listed: $($e.Exception.Message)") }
+    foreach ($file in ($listed | Where-Object { $_.Extension -in $extensions })) { $files.Add($file) }
+}
+
+function Read-ResultFile {
+    param($File)
+    try { return [System.IO.File]::ReadAllText($File.FullName) }
+    catch { $unprocessed.Add("$($File.FullName): could not be read: $($_.Exception.Message)"); return $null }
 }
 
 $changed = 0
 if (-not $Check) {
     foreach ($file in $files) {
-        $text = Get-Content -Path $file.FullName -Raw
+        $text = Read-ResultFile $file
         if ($null -eq $text) { continue }
-        $clean = ConvertTo-PublishableText -Text (Get-SanitizedPath $text) -Identifiers $Identifiers
+        # JSON through its string values only, so keys and literals stay valid.
+        $clean = if ($file.Extension -eq '.json') { ConvertTo-PublishableJson -Json $text -Identifiers $Identifiers } else { ConvertTo-PublishableText -Text (Get-SanitizedPath $text) -Identifiers $Identifiers }
         if ($clean -ne $text) {
-            # Written without a trailing newline change and as UTF-8, like the harness writes.
-            [System.IO.File]::WriteAllText($file.FullName, $clean, (New-Object System.Text.UTF8Encoding($false)))
-            $changed++
+            # UTF-8 without a byte order mark, like the harness writes.
+            try {
+                [System.IO.File]::WriteAllText($file.FullName, $clean, (New-Object System.Text.UTF8Encoding($false)))
+                $changed++
+            } catch { $unprocessed.Add("$($file.FullName): could not be rewritten: $($_.Exception.Message)") }
         }
     }
-    Write-Host "sanitized: $changed of $(@($files).Count) file(s) changed"
+    Write-Host "sanitized: $changed of $($files.Count) file(s) changed"
 }
 
 $found = 0
 foreach ($file in $files) {
-    $text = Get-Content -Path $file.FullName -Raw
-    foreach ($hit in @(Find-PrivateText -Text $text -Identifiers $Identifiers)) {
+    $text = Read-ResultFile $file
+    if ($null -eq $text) { continue }
+    foreach ($hit in @(Find-PrivateContent -Text $text -IsJson ($file.Extension -eq '.json') -Identifiers $Identifiers)) {
         $found++
         Write-Host "still private: $($file.Name) line $($hit.line): $($hit.kinds)"
     }
 }
+$failed = $false
+if ($unprocessed.Count -gt 0) {
+    foreach ($item in ($unprocessed | Select-Object -Unique)) { Write-Host "not processed: $(Get-SanitizedPath $item)" -ForegroundColor Red }
+    Write-Host 'the check is incomplete: fix the files above and run it again' -ForegroundColor Red
+    $failed = $true
+}
 if ($found -gt 0) {
     Write-Host "$found line(s) still match a private pattern" -ForegroundColor Red
-    exit 1
+    $failed = $true
 }
+if ($failed) { exit 1 }
 Write-Host 'no private pattern found (also read the files before publishing)' -ForegroundColor Green
 exit 0
