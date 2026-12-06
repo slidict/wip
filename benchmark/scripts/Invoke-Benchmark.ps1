@@ -53,28 +53,8 @@ function Write-Log {
     }
 }
 
-function ConvertTo-WslPath {
-    # Robust drive-letter conversion instead of a bare Substring assumption, and the result is
-    # always shell-escaped by the caller (ConvertTo-BashSingleQuoted) rather than interpolated
-    # directly into a single-quoted Bash string, where an apostrophe in the path would otherwise
-    # break — or change the meaning of — the command.
-    param([string]$WindowsPath)
-    $full = (Resolve-Path $WindowsPath).Path
-    if ($full -notmatch '^[A-Za-z]:\\') {
-        throw "Cannot convert '$full' to a WSL path: expected a drive-letter path such as C:\...; UNC paths and PSDrives are not supported here."
-    }
-    $drive = $full.Substring(0, 1).ToLower()
-    $rest = $full.Substring(2).Replace('\', '/')
-    return "/mnt/$drive$rest"
-}
-
-function ConvertTo-BashSingleQuoted {
-    param([string]$Value)
-    # Standard POSIX single-quote escaping: close the quote, emit an escaped literal quote,
-    # reopen — a single-quoted string otherwise cannot contain a literal single quote at all.
-    return "'" + ($Value -replace "'", "'\''") + "'"
-}
-
+# ConvertTo-WslPath and ConvertTo-BashSingleQuoted live in common.ps1, shared with
+# Invoke-BackendMatrix.ps1.
 $wslAppDir = ConvertTo-WslPath $AppDir
 $wslAppDirQuoted = ConvertTo-BashSingleQuoted $wslAppDir
 
@@ -170,23 +150,7 @@ function Stop-App {
 
 function Get-Backend { param([string]$Config) if ($Config -match 'docker$') { 'docker' } else { 'wip' } }
 
-function Wait-WslDockerReady {
-    # Docker Desktop's WSL integration exposes /var/run/docker.sock inside the distro via its
-    # own forwarder, which has been observed live to lag behind `docker info` succeeding on the
-    # Windows side right after a fresh Docker Desktop start — `docker run` inside WSL then fails
-    # with "Cannot connect to the Docker daemon" even though the engine itself is already up.
-    # Poll from inside the distro specifically, not just the Windows side, before calling
-    # wsl-docker's infra "ready".
-    param([string]$Distro, [double]$TimeoutSec = 30)
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
-        $r = Invoke-TimedWsl -Distro $Distro -BashCommand 'docker info'
-        if ($r.ExitCode -eq 0) { $sw.Stop(); return [pscustomobject]@{ Ready = $true; ElapsedMs = $sw.Elapsed.TotalMilliseconds } }
-        Start-Sleep -Milliseconds 500
-    }
-    $sw.Stop()
-    return [pscustomobject]@{ Ready = $false; ElapsedMs = $sw.Elapsed.TotalMilliseconds }
-}
+# Wait-WslDockerReady lives in common.ps1, shared with Invoke-BackendMatrix.ps1.
 
 function Start-Infra {
     param([string]$Config, [string]$Backend)

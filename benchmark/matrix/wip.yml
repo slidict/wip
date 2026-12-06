@@ -1,0 +1,20 @@
+# Copied to the root of each benchmark source location by Invoke-BackendMatrix.ps1, so the wip
+# backend runs the same toolbox image, mount and working directory as the wslc backend:
+# `wip run` for workloads, `wip up -d` / `wip exec` / `wip down` for the container lifecycle,
+# `wip build` for the image build.
+version: 1
+mode: container
+container: wip-bench-matrix
+dependencies:
+  wip-bench-matrix:
+    image: wip-bench-toolbox:latest
+    volumes:
+      - ".:/work"
+    workdir: /work
+    remove: true
+    command: sleep 600
+commands:
+  build:
+    type: build
+    context: fixture/build
+    tag: wip-bench-build:latest

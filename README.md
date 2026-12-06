@@ -457,6 +457,10 @@ Windows 11 PC): wip served ~40% higher throughput and about half the p50 latency
 Desktop, at roughly half the host CPU under load — see the
 [full report](benchmark/results/20260915-2252/report.md) for the numbers and caveats.
 
+A second harness, the backend matrix, compares wslc, wip and Docker Desktop across container
+start and removal, image builds, git, file I/O, package installs, a test run, and host CPU and
+memory; [`benchmark/README.md`](benchmark/README.md) has the method and how to run it.
+
 ## Contributing
 
 Bug reports and pull requests are welcome on [GitHub](https://github.com/slidict/wip). See

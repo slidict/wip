@@ -144,6 +144,14 @@ Do not run a prune across the whole existing environment, and do not perform a d
 sweep up existing data. If space reclamation would affect the existing environment, show that
 impact and confirm before proceeding.
 
+## Backend matrix
+
+For the broader comparison (container lifecycle, image builds, git, file I/O, package installs,
+a test run, and host CPU and memory, per backend, source location and cache state), use
+`benchmark/scripts/Invoke-BackendMatrix.ps1` and follow [benchmark/README.md](../../../benchmark/README.md#backend-matrix).
+The rules in this skill apply to it too: confirm with the user before a run, measure one
+backend at a time, and record what is not available as N/A instead of substituting.
+
 ## How to run this
 
 Bundle the measurement logic into reusable scripts. If scripts already exist, use them — don't

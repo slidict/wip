@@ -46,6 +46,12 @@ jobs:
         shell: pwsh
         run: ./benchmark/scripts/Test-SanitizeBenchmarkPath.ps1
 
+      # Parses every benchmark script, checks the JavaScript, and unit-tests the statistics,
+      # sanitizer and N/A path. It never runs a benchmark.
+      - name: Validate and test the backend matrix scripts
+        shell: pwsh
+        run: ./benchmark/scripts/Test-BackendMatrix.ps1
+
       - name: Build
         run: dotnet build wip.slnx --configuration Release --no-restore
 
