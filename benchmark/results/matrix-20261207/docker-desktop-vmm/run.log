@@ -1,0 +1,49 @@
+[2026-12-07T19:38:50.0870519+09:00] backend matrix: backend=docker-desktop-vmm runs=10 cache=cold,warm source=windows,wsl scenarios=cli-startup,container-lifecycle,image-build,git-grep,git-worktree,small-io,large-io,bundle-install,npm-install,test-run,resources
+[2026-12-07T19:38:56.6929832+09:00] toolbox image pinned to sha256:c9eee419b1f2c5d126aa44c80151cf0f1120927df2a725f86657a117a1aa4e34
+[2026-12-07T19:39:01.2298070+09:00] environment.json written to <repo-root>\benchmark\results\matrix-20261207\docker-desktop-vmm\environment.json
+[2026-12-07T19:39:17.3011540+09:00] preparing the fixture in the windows source location (untimed)
+[2026-12-07T19:39:45.8101285+09:00] seeding the bundle-install warm cache in the windows source location (untimed; downloads once)
+[2026-12-07T19:39:51.6988364+09:00] seeding the npm-install warm cache in the windows source location (untimed; downloads once)
+[2026-12-07T19:40:09.4982368+09:00] source wsl is N/A: the backend did not see the source location through its bind mount (sentinel not found; exit 125: docker: Error response from daemon: Mount denied: <path><user>/wip-bench-matrix is inside the WSL distro "Ubuntu". With Docker VMM, only files on Windows drives (for example under <path>) can be bind-mounted from WSL. Run 'docker run --help' for more information WIPBENCH_ORIGIN_NS=251660159). Not substituted
+[2026-12-07T19:40:09.8317284+09:00] === cli-startup source=windows cache=n/a ===
+[2026-12-07T19:40:12.4092871+09:00] === container-lifecycle source=windows cache=cold ===
+[2026-12-07T19:50:50.7743148+09:00] === container-lifecycle source=windows cache=warm ===
+[2026-12-07T19:50:57.9496289+09:00] === image-build source=windows cache=cold ===
+[2026-12-07T19:51:07.1362410+09:00] === image-build source=windows cache=warm ===
+[2026-12-07T19:51:10.9452423+09:00] === git-grep source=windows cache=cold ===
+[2026-12-07T19:59:37.5391506+09:00] === git-grep source=windows cache=warm ===
+[2026-12-07T19:59:47.5012406+09:00] === git-worktree source=windows cache=cold ===
+[2026-12-07T20:10:11.8453847+09:00] === git-worktree source=windows cache=warm ===
+[2026-12-07T20:15:59.5869747+09:00] === small-io source=windows cache=cold ===
+[2026-12-07T20:24:31.5222121+09:00] === small-io source=windows cache=warm ===
+[2026-12-07T20:24:46.4952349+09:00] === large-io source=windows cache=cold ===
+[2026-12-07T20:33:18.5622271+09:00] === large-io source=windows cache=warm ===
+[2026-12-07T20:33:34.8673724+09:00] === bundle-install source=windows cache=cold ===
+[2026-12-07T20:35:35.7543888+09:00] === bundle-install source=windows cache=warm ===
+[2026-12-07T20:36:02.2777919+09:00] === npm-install source=windows cache=cold ===
+[2026-12-07T20:36:53.2179473+09:00] === npm-install source=windows cache=warm ===
+[2026-12-07T20:37:20.1578170+09:00] === test-run source=windows cache=cold ===
+[2026-12-07T20:45:51.0321098+09:00] === test-run source=windows cache=warm ===
+[2026-12-07T20:46:03.7954419+09:00] === resources round 1 ===
+[2026-12-07T20:48:27.6131228+09:00] removed a leftover wip-bench-matrix container (after container_idle)
+[2026-12-07T20:49:13.6534496+09:00] === resources round 2 ===
+[2026-12-07T20:51:37.4156527+09:00] removed a leftover wip-bench-matrix container (after container_idle)
+[2026-12-07T20:52:23.1600496+09:00] === resources round 3 ===
+[2026-12-07T20:54:46.8370128+09:00] removed a leftover wip-bench-matrix container (after container_idle)
+[2026-12-07T20:55:32.5744307+09:00] === resources round 4 ===
+[2026-12-07T20:57:56.3104640+09:00] removed a leftover wip-bench-matrix container (after container_idle)
+[2026-12-07T20:58:42.0549577+09:00] === resources round 5 ===
+[2026-12-07T21:01:06.0730152+09:00] removed a leftover wip-bench-matrix container (after container_idle)
+[2026-12-07T21:01:51.7949137+09:00] === resources round 6 ===
+[2026-12-07T21:04:15.5343150+09:00] removed a leftover wip-bench-matrix container (after container_idle)
+[2026-12-07T21:05:01.2828436+09:00] === resources round 7 ===
+[2026-12-07T21:07:25.1773834+09:00] removed a leftover wip-bench-matrix container (after container_idle)
+[2026-12-07T21:08:10.8805916+09:00] === resources round 8 ===
+[2026-12-07T21:10:34.6517755+09:00] removed a leftover wip-bench-matrix container (after container_idle)
+[2026-12-07T21:11:20.3539330+09:00] === resources round 9 ===
+[2026-12-07T21:13:44.0072159+09:00] removed a leftover wip-bench-matrix container (after container_idle)
+[2026-12-07T21:14:29.7647282+09:00] === resources round 10 ===
+[2026-12-07T21:16:53.3858541+09:00] removed a leftover wip-bench-matrix container (after container_idle)
+[2026-12-07T21:17:40.0379344+09:00] report.md written to <repo-root>\benchmark\results\matrix-20261207\docker-desktop-vmm\report.md
+[2026-12-07T21:17:40.7934522+09:00] publishable check: 0 line(s) still match a private pattern
+[2026-12-07T21:17:40.7959564+09:00] done
