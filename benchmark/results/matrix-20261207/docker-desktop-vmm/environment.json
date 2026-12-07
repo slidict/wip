@@ -1,0 +1,100 @@
+﻿{
+    "capturedAt":  "2026-12-07T19:38:56.8934407+09:00",
+    "harness":  {
+                    "backend":  "docker-desktop-vmm",
+                    "runs":  10,
+                    "warmups":  1,
+                    "cache":  [
+                                  "cold",
+                                  "warm"
+                              ],
+                    "sources":  [
+                                    "windows",
+                                    "wsl"
+                                ],
+                    "scenarios":  [
+                                      "cli-startup",
+                                      "container-lifecycle",
+                                      "image-build",
+                                      "git-grep",
+                                      "git-worktree",
+                                      "small-io",
+                                      "large-io",
+                                      "bundle-install",
+                                      "npm-install",
+                                      "test-run",
+                                      "resources"
+                                  ],
+                    "concurrency":  4,
+                    "resourceSampleSec":  30,
+                    "windowsSourceDir":  "default: %TEMP%<path>",
+                    "wslDistro":  "default: Ubuntu",
+                    "wslSourceDir":  "default: ~/wip-bench-matrix",
+                    "toolboxImage":  "wip-bench-toolbox:latest",
+                    "buildImage":  "wip-bench-build:latest",
+                    "workloadSizes":  {
+                                          "repoFiles":  5000,
+                                          "smallFiles":  2000,
+                                          "smallFileBytes":  4096,
+                                          "largeFileMB":  256,
+                                          "testFiles":  40
+                                      },
+                    "wipRepoCommit":  "7b077195a8323626422b091d53d52d2a5fb260d9"
+                },
+    "host":  {
+                 "os":  "Microsoft Windows 11 Pro",
+                 "osVersion":  "10.0.26300",
+                 "windowsBuild":  "26300.10075 (26H2)",
+                 "systemManufacturer":  "Micro-Star International Co., Ltd.",
+                 "systemModel":  "MS-7D32",
+                 "cpu":  "12th Gen Intel(R) Core(TM) i7-12700KF",
+                 "cpuCores":  12,
+                 "cpuLogicalProcessors":  20,
+                 "totalPhysicalMemoryGB":  63.86,
+                 "powerPlan":  {
+                                   "guid":  "3a7dfc88-ddd9-49da-8b1c-4d0ec80dca4f",
+                                   "name":  "究極のパフォーマンス"
+                               },
+                 "powerPlanRaw":  "電源設定の GUID: 3a7dfc88-ddd9-49da-8b1c-4d0ec80dca4f  (究極のパフォーマンス)",
+                 "onBattery":  "no battery",
+                 "defenderRealTimeProtection":  true
+             },
+    "wsl":  {
+                "versionRaw":  "WSL バージョン: 3.0.5.0\r\nカーネル バージョン: 6.18.58.1-1\r\nWSLg バージョン: 1.0.79\r\nMSRDC バージョン: 1.2.7391\r\nDirect3D バージョン: 1.611.1-81528511\r\nDXCore バージョン: 10.0.26100.1-240331-1435.ge-release\r\nWindows バージョン: 10.0.26300.10075\r\n",
+                "version":  "3.0.5.0",
+                "parsed":  {
+                               "WSL バージョン":  "3.0.5.0",
+                               "カーネル バージョン":  "6.18.58.1-1",
+                               "WSLg バージョン":  "1.0.79",
+                               "MSRDC バージョン":  "1.2.7391",
+                               "Direct3D バージョン":  "1.611.1-81528511",
+                               "DXCore バージョン":  "10.0.26100.1-240331-1435.ge-release",
+                               "Windows バージョン":  "10.0.26300.10075"
+                           },
+                "wslconfig":  "absent"
+            },
+    "isolation":  {
+                      "dockerDesktopRunning":  true,
+                      "wslcSessions":  1
+                  },
+    "images":  {
+                   "toolboxRef":  "sha256:c9eee419b1f2c5d126aa44c80151cf0f1120927df2a725f86657a117a1aa4e34",
+                   "toolboxBase":  "ruby:3.3-alpine@sha256:218e5df19efda62fdee39a6f9b016d277a5f0c6e3e89345047ac83c88b97b203",
+                   "buildBase":  "node:22-alpine@sha256:c610fcdfb1d5b4740dd70c284ed3cb16bb857e0f7166196e36a5501df7a3aa32",
+                   "toolbox":  "sha256:c9eee419b1f2c5d126aa44c80151cf0f1120927df2a725f86657a117a1aa4e34 [\"wip-bench-toolbox@sha256:c9eee419b1f2c5d126aa44c80151cf0f1120927df2a725f86657a117a1aa4e34\"]",
+                   "buildBaseLocal":  "sha256:c610fcdfb1d5b4740dd70c284ed3cb16bb857e0f7166196e36a5501df7a3aa32 [\"node@sha256:c610fcdfb1d5b4740dd70c284ed3cb16bb857e0f7166196e36a5501df7a3aa32\"]"
+               },
+    "dockerDesktop":  {
+                          "appVersion":  "4.101.0.247714 (file 4.101.0.247714)",
+                          "cliVersionRaw":  "29.10.1 (client) / 29.10.1 (server)",
+                          "context":  "desktop-linux",
+                          "settingsFile":  "found",
+                          "engine":  {
+                                         "engine":  "vmm",
+                                         "evidence":  "EngineTypeWindows=docker-vmm"
+                                     },
+                          "settings":  {
+                                           "EngineTypeWindows":  "docker-vmm"
+                                       }
+                      }
+}
