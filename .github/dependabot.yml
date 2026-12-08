@@ -7,11 +7,15 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 3
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 3
 
   # The base is pinned by tag and digest, and Dependabot updates both.
   # Merging the PR rebuilds and publishes the gateway image.
@@ -20,3 +24,5 @@ updates:
     directory: "/gateway"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 3
