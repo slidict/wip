@@ -20,9 +20,9 @@
       },
       "xunit.runner.visualstudio": {
         "type": "Direct",
-        "requested": "[4.0.0, )",
-        "resolved": "4.0.0",
-        "contentHash": "kzLFyBYUnoidpGOXvpNOfIo8C92gVgVR6X8ncHwhcrDYugiOut5rrhDkr0L3cWHd7J2pKXf6LgaeXoBBDlx1ag=="
+        "requested": "[4.0.2, )",
+        "resolved": "4.0.2",
+        "contentHash": "zRaPcOvd5MTEJlYqRVf4J3zgr2yNL/QDUV13hNJAumjHOwEXvAnSBqSoWTkILdFXbWyQ+VJki7eTWoLJwv5AhQ=="
       },
       "xunit.v3": {
         "type": "Direct",
@@ -173,7 +173,7 @@
         "type": "Project",
         "dependencies": {
           "System.CommandLine": "[3.0.0, )",
-          "Wip.Core": "[2.13.1, )"
+          "Wip.Core": "[2.16.0, )"
         }
       },
       "wip.core": {
