@@ -10,14 +10,6 @@ namespace Wip.Tests;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <see cref="WikiTapeTests"/> already refuses it, but only inside <c>docs/tapes</c>, because
-/// that is what the wiki links to as raw URLs. That is where the check was, and the references
-/// were everywhere else: the volume contract, the lifecycle docs, two XML doc comments, a
-/// benchmark script's synopsis. None of them is under <c>docs/tapes</c>, so nothing ever
-/// failed. A guard whose scope excludes where the problem lives is not a guard, and every
-/// revision of this file has been about closing another way for it to pass without looking.
-/// </para>
-/// <para>
 /// Content is searched with <c>git grep</c> over both the index and the working tree, and
 /// paths over <c>git ls-files</c>. The index because a commit publishes what is staged; the
 /// working tree because <c>git commit -a</c> and <c>git commit &lt;path&gt;</c> stage it on the
@@ -40,11 +32,6 @@ namespace Wip.Tests;
 /// by putting the exact string this test exists to keep out of the repository into a tracked,
 /// published file. The digest catches the same mistake while leaving nothing readable behind;
 /// it is a commitment, not a secret (see <see cref="PatternDigest"/>). Do not inline it.
-/// </para>
-/// <para>
-/// Nothing is allowlisted either. <see cref="WikiTapeTests"/> takes the name from
-/// <see cref="PrivateTracker"/> rather than spelling it out, so it stays inside the search like
-/// every other file; excluding it would have left 300 lines of ordinary test code unsearched.
 /// </para>
 /// <para>
 /// Only the literal name is matched. A bare <c>#NNN</c> cannot be checked here, because this
@@ -235,8 +222,7 @@ public class PrivateTrackerReferenceTests
     /// Runs git with the guard applied. Separate from <see cref="RunGitRaw"/> because the guard
     /// is itself computed by running git: routing that first call through the guard would have
     /// it read its own uninitialised field, and asserting from a static initialiser surfaces as
-    /// a <c>TypeInitializationException</c> in every test that touches this class --
-    /// <see cref="WikiTapeTests"/> included, since it reads <see cref="PrivateTracker"/>.
+    /// a <c>TypeInitializationException</c> in every test that touches this class.
     /// </summary>
     private static (string Output, string Error, int ExitCode) RunGit(string root, string[] arguments)
     {
