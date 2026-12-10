@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run in a disposable recording directory containing docs/tapes.
-set -euo pipefail
+set -Eeuo pipefail
+# Name the command that stopped the prep: the workflow keeps only this script's output.
+trap 'status=$?; printf "prepare.sh: line %s exited %s: %s\n" "$LINENO" "$status" "$BASH_COMMAND" >&2' ERR
 slug=${1:?Usage: bash docs/tapes/prepare.sh SLUG}
 slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch wip-sandbox-relay)
 if [[ $slug == --list ]]; then
@@ -141,13 +143,17 @@ EOF
     cp wip.yml recording.yml
     wip sandbox create reporter
     # Through stdin, as the end-to-end relay test does, with Windows line endings removed.
+    # Like that test, stdin is a regular file rather than a Git Bash pipe, which a take
+    # fed without leaving either file behind.
     for pair in scripts/herdr-report:/tmp/herdr-report docs/tapes/demo-agent.sh:/tmp/demo-agent; do
       {
         printf "cat > %s <<'WIP_TAPES_FILE'\n" "${pair#*:}"
         tr -d '\r' < "${pair%%:*}"
         printf 'WIP_TAPES_FILE\nchmod 755 %s\n' "${pair#*:}"
-      } | wip sandbox exec reporter --interactive -- sh
+      } > .reporter-install.sh
+      wip sandbox exec reporter --interactive -- sh < .reporter-install.sh
     done
+    rm -f .reporter-install.sh
     wip sandbox exec reporter -- test -x /tmp/herdr-report
     wip sandbox exec reporter -- test -x /tmp/demo-agent
     ;;
