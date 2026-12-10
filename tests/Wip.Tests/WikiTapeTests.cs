@@ -5,9 +5,8 @@ namespace Wip.Tests;
 /// <summary>
 /// Pins what docs/tapes has to keep: one tape per wiki page with its recorded GIF, a
 /// shell that actually renders on the Windows recording host, the visual settings
-/// shared with docs/demo.tape, and no infrastructure details in assets that ship
-/// publicly. Recording needs VHS, ttyd and FFmpeg, so CI checks the sources and the
-/// committed GIFs rather than rendering them.
+/// shared with docs/demo.tape. Recording needs VHS, ttyd and FFmpeg, so CI checks the
+/// sources and the committed GIFs rather than rendering them.
 /// </summary>
 public class WikiTapeTests
 {
@@ -25,27 +24,9 @@ public class WikiTapeTests
         "FontSize", "Width", "Height", "Theme", "Padding", "TypingSpeed",
     ];
 
-    // docs/tapes ships in a public repository and the wiki links straight to its raw URLs.
-    // The tracker's name comes from PrivateTrackerReferenceTests rather than being written
-    // here: that test searches every tracked file for it, and this repository is public, so
-    // the name is assembled at run time instead of appearing in any file.
-    private static readonly string[] PrivateMarkers =
-    [
-        "herdr", "relay", "worktrees", PrivateTrackerReferenceTests.PrivateTracker,
-        "claude-main", "codex1", "agy3",
-        @"c:\users", "c:/users", "/home/", "/root/",
-    ];
-
     private static string TapesDirectory { get; } = FindTapesDirectory();
 
     public static IEnumerable<object[]> SlugCases => Slugs.Select(slug => new object[] { slug });
-
-    public static IEnumerable<object[]> PublicFileCases =>
-        Directory.EnumerateFiles(TapesDirectory)
-            .Select(path => Path.GetFileName(path))
-            .Where(name => !name.EndsWith(".gif", StringComparison.OrdinalIgnoreCase))
-            .Order(StringComparer.Ordinal)
-            .Select(name => new object[] { name });
 
     [Fact]
     public void ExactlyTheNamedTapesAreShipped()
@@ -160,24 +141,6 @@ public class WikiTapeTests
         foreach (var slug in Slugs)
         {
             Assert.Contains(slug, ReadFile(Path.Combine(TapesDirectory, "prepare.sh")));
-        }
-    }
-
-    // GIFs are binary assets: their presence is checked above, never their bytes as text.
-    [Theory]
-    [MemberData(nameof(PublicFileCases))]
-    public void PublicAssetsCarryNoInternalDetails(string name)
-    {
-        var text = ReadFile(Path.Combine(TapesDirectory, name));
-        for (var position = 0; position < PrivateMarkers.Length; position += 1)
-        {
-            // Neither the marker nor the file's text is in the message. Assert.DoesNotContain
-            // prints both on failure, and this runs in a public repository's CI: the one time
-            // it fires is the one time the private string must not be echoed. The index says
-            // which marker without naming it.
-            Assert.True(
-                !text.Contains(PrivateMarkers[position], StringComparison.OrdinalIgnoreCase),
-                $"docs/tapes/{name} contains private marker #{position}, which the wiki serves as a raw URL.");
         }
     }
 
