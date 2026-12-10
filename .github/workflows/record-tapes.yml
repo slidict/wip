@@ -216,6 +216,9 @@ jobs:
           # (60 s each).
           deadline=$(( SECONDS + RECORD_BUDGET_SECONDS ))
           cp -R docs/tapes C:/wip-demo/docs/
+          # The wip-sandbox-relay take installs the shim from this repository in its sandbox.
+          mkdir -p C:/wip-demo/scripts
+          cp scripts/herdr-report C:/wip-demo/scripts/
           cd C:/wip-demo
           touch .wip-tapes-recording
           # Copies from the checkout must not count as successful recordings.

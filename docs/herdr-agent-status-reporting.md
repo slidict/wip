@@ -1,7 +1,10 @@
 # Herdr agent status reporting from sandboxes
 
 Design contract based on a measured sandbox FIFO channel and Herdr named-pipe IPC.
-The transport works on the real host; relay and hook integration remain to implement.
+The relay (`wip sandbox relay`) and the in-sandbox shim (`scripts/herdr-report`) are
+implemented; CLI hook integration remains to implement.
+
+![A scripted agent reports an approval wait through wip sandbox relay](https://raw.githubusercontent.com/slidict/wip/main/docs/tapes/wip-sandbox-relay.gif)
 
 ## Goals and non-goals
 

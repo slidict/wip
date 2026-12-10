@@ -2,7 +2,7 @@
 # Run in a disposable recording directory containing docs/tapes.
 set -euo pipefail
 slug=${1:?Usage: bash docs/tapes/prepare.sh SLUG}
-slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch)
+slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch wip-sandbox-relay)
 if [[ $slug == --list ]]; then
   printf '%s\n' "${slugs[@]}"
   exit 0
@@ -15,10 +15,18 @@ if [[ ! -f .wip-tapes-recording ]]; then
   echo 'Create .wip-tapes-recording in a disposable recording directory first.' >&2
   exit 1
 fi
+# A wip-sandbox-relay take that did not reach its hidden teardown leaves the stub and the
+# relay running, and the relay's lock would refuse the next take's relay.
+if [[ -f .relay-take.pids ]]; then
+  while read -r pid; do
+    taskkill //F //T //PID "${pid%$'\r'}" > /dev/null 2>&1 || true
+  done < .relay-take.pids
+  rm -f .relay-take.pids
+fi
 if [[ -f wip.yml ]]; then
   # Missing containers or sandboxes must not prevent the next take.
   wip down || true
-  for sandbox in demo scanner target; do
+  for sandbox in demo scanner target reporter; do
     if grep -q "^  - name: ${sandbox}$" wip.yml; then
       wip sandbox destroy "$sandbox" || true
     fi
@@ -120,5 +128,30 @@ EOF
       sleep 2
     done
     printf 'http://%s:8080/\n' "$target_ip" > .target-url
+    ;;
+  wip-sandbox-relay)
+    # The take runs the real shim from this repository; copy it beside docs/ (README.md).
+    if [[ ! -f scripts/herdr-report ]]; then
+      echo 'Copy scripts/herdr-report into the recording directory first.' >&2
+      exit 1
+    fi
+    rm -f reports.log relay.log .report-stub.ready
+    cat >> wip.yml <<'EOF'
+  - name: reporter
+    image: wip-tapes-app:latest
+    report_relay: true
+EOF
+    cp wip.yml recording.yml
+    wip sandbox create reporter
+    # Through stdin, as the end-to-end relay test does, with Windows line endings removed.
+    for pair in scripts/herdr-report:/tmp/herdr-report docs/tapes/demo-agent.sh:/tmp/demo-agent; do
+      {
+        printf "cat > %s <<'WIP_TAPES_FILE'\n" "${pair#*:}"
+        tr -d '\r' < "${pair%%:*}"
+        printf 'WIP_TAPES_FILE\nchmod 755 %s\n' "${pair#*:}"
+      } | wip sandbox exec reporter --interactive -- sh
+    done
+    wip sandbox exec reporter -- test -x /tmp/herdr-report
+    wip sandbox exec reporter -- test -x /tmp/demo-agent
     ;;
 esac

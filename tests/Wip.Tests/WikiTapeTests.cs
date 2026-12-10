@@ -15,7 +15,7 @@ public class WikiTapeTests
         "getting-started", "wip-up", "wip-build", "wip-shell", "wip-logs", "wip-sync", "wip-sandbox", "wip-security-scan",
         "wip-init", "wip-ps", "wip-config", "wip-volume", "wip-doctor",
         "wip-version", "wip-help", "wip-manual", "wip-stop", "wip-restart", "wip-down", "wip-exec", "wip-run",
-        "wip-dispatch",
+        "wip-dispatch", "wip-sandbox-relay",
     ];
 
     // Settings the tapes share with docs/demo.tape so every recording looks the same.
