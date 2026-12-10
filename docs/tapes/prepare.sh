@@ -142,19 +142,14 @@ EOF
 EOF
     cp wip.yml recording.yml
     wip sandbox create reporter
-    # Through stdin, as the end-to-end relay test does, with Windows line endings removed.
-    # Like that test, stdin is a regular file rather than a Git Bash pipe, which a take
-    # fed without leaving either file behind.
+    # Each file goes in as a base64 argument, with Windows line endings removed.
+    # MSYS_NO_PATHCONV stops Git Bash from rewriting the /tmp paths for the native wip.exe.
     for pair in scripts/herdr-report:/tmp/herdr-report docs/tapes/demo-agent.sh:/tmp/demo-agent; do
-      {
-        printf "cat > %s <<'WIP_TAPES_FILE'\n" "${pair#*:}"
-        tr -d '\r' < "${pair%%:*}"
-        printf 'WIP_TAPES_FILE\nchmod 755 %s\n' "${pair#*:}"
-      } > .reporter-install.sh
-      wip sandbox exec reporter --interactive -- sh < .reporter-install.sh
+      b64=$(tr -d '\r' < "${pair%%:*}" | base64 -w0)
+      MSYS_NO_PATHCONV=1 wip sandbox exec reporter -- \
+        sh -c 'printf %s "$1" | base64 -d > "$2" && chmod 755 "$2"' sh "$b64" "${pair#*:}"
     done
-    rm -f .reporter-install.sh
-    wip sandbox exec reporter -- test -x /tmp/herdr-report
-    wip sandbox exec reporter -- test -x /tmp/demo-agent
+    MSYS_NO_PATHCONV=1 wip sandbox exec reporter -- test -x /tmp/herdr-report
+    MSYS_NO_PATHCONV=1 wip sandbox exec reporter -- test -x /tmp/demo-agent
     ;;
 esac
