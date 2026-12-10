@@ -1,6 +1,6 @@
 # Wiki terminal recordings
 
-These twenty-two VHS tapes record real commands in PowerShell with a shared fixture.
+These twenty-three VHS tapes record real commands in PowerShell with a shared fixture.
 The GIFs are recorded on a Windows host and committed next to their tapes.
 
 ## Tools
@@ -17,7 +17,10 @@ wip 2.14.0 and WSLC 3.0.5. The `wip-doctor` take was recorded by the
 `wip-manual`, `wip-stop`, `wip-restart`, `wip-down`, `wip-exec`, `wip-run`,
 and `wip-dispatch` takes were also recorded by the **Record tapes** workflow
 with wip 2.15.0 built from the recorded commit (VHS 0.12.1, ttyd 1.7.3,
-FFmpeg 9.0.2). Install the recording tools from the
+FFmpeg 9.0.2). The `wip-sandbox-relay` take was recorded by the **Record tapes**
+workflow with wip 2.16.0 built from the recorded commit (VHS 0.12.1, ttyd 1.7.3,
+FFmpeg 9.0.2). It needs wip 2.11.0 or newer: older versions reject the
+`report_relay:` key and have no `wip sandbox relay`. Install the recording tools from the
 [VHS instructions](https://github.com/charmbracelet/vhs#installation),
 [ttyd releases](https://github.com/tsl0922/ttyd/releases), and
 [FFmpeg downloads](https://ffmpeg.org/download.html).
@@ -52,7 +55,7 @@ A hung step fails its take instead of the whole job: preparation stops after
 summary), and takes not started within 55 minutes of the recording start are listed as
 `skipped: budget`. `logs/tools.log` records the VHS, ttyd and browser versions
 and whether minimal `cmd` and PowerShell takes finish (`logs/probe-*`).
-An empty `tapes` input records all twenty-two slugs in one job, including the long stop
+An empty `tapes` input records all twenty-three slugs in one job, including the long stop
 and restart takes. Such a run has failed partway (the runner lost its connection, and
 later takes started PowerShell with broken arguments, giving blank GIFs) and can also
 reach the 55-minute budget. Enter a few slugs per run instead of leaving the input empty.
@@ -85,8 +88,9 @@ path when WSLC expects a Windows filesystem path.
 From the repository root, copy the assets:
 
 ```bash
-mkdir -p C:/wip-demo/docs
+mkdir -p C:/wip-demo/docs C:/wip-demo/scripts
 cp -R docs/tapes C:/wip-demo/docs/
+cp scripts/herdr-report C:/wip-demo/scripts/
 cd C:/wip-demo
 touch .wip-tapes-recording
 ```
@@ -161,15 +165,21 @@ bash docs/tapes/prepare.sh wip-run
 vhs docs/tapes/wip-run.tape
 bash docs/tapes/prepare.sh wip-dispatch
 vhs docs/tapes/wip-dispatch.tape
+bash docs/tapes/prepare.sh wip-sandbox-relay
+vhs docs/tapes/wip-sandbox-relay.tape
+powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Verify
 ```
 
-Or generate all twenty-two sequentially on the recording host, stopping on failure. This
+Or generate all twenty-three sequentially on the recording host, stopping on failure. This
 local loop has no time budget, and the workflow's per-run advice above does not apply to it:
 
 ```bash
-for slug in getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch; do
+for slug in getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch wip-sandbox-relay; do
   bash docs/tapes/prepare.sh "$slug" || break
   vhs "docs/tapes/$slug.tape" || break
+  if [[ $slug == wip-sandbox-relay ]]; then
+    powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Verify || break
+  fi
 done
 ```
 
@@ -201,6 +211,17 @@ The security-scan take appends an internal `scan` network plus `target` and
 `scanner` sandboxes using the digest-pinned ZAP image, warms the image by
 creating `target` (which serves `/tmp/index.html` over HTTP on port 8080), and
 writes `target`'s internal IPv4 URL to `.target-url` before recording.
+The sandbox relay take appends a `reporter` sandbox with `report_relay: true`, creates
+it, and installs the repository's `scripts/herdr-report` shim and `demo-agent.sh` into
+its `/tmp` (the workflow copies the shim into the recording directory, as the copy step
+above does). Its hidden setup runs `relay-take.ps1`, which starts `report-stub.ps1` on a
+random named pipe in place of Herdr and `wip sandbox relay reporter --upstream` against
+that pipe, each in a hidden console, with `HERDR_PANE_ID` set to `demo-pane`. The stub
+answers like Herdr and appends one line per report to `reports.log`; the relay logs to
+`relay.log` (standard output goes to `relay.stdout.log`). The scripted agent, labelled `demo`, reports through the real shim, waits
+for approval, and the take types `y`. The hidden teardown stops the stub and the relay;
+preparation also stops them if an earlier take did not reach its teardown. The upstream
+is a stub, so the take shows wip's side of the reporting path, not Herdr's display.
 The sync take uses PowerShell `Start-Job` with absolute file paths because jobs
 use a separate working directory. A hidden readiness marker confirms startup
 before a second marker starts the three-second edit countdown; a 12-second
@@ -215,9 +236,25 @@ any changed source assets. Wiki pages reference the committed GIFs through
 
 `![wip up demo](https://raw.githubusercontent.com/slidict/wip/main/docs/tapes/wip-up.gif)`
 
+After the sandbox relay take, stop the hidden stub and relay before destroying
+`reporter`. Run this from the recording directory even if VHS was interrupted:
+
+```bash
+powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Stop
+```
+
+VHS can exit successfully even when the hidden `-Verify` in the tape fails, so the local
+steps above run `relay-take.ps1 -Verify` again after VHS and stop on a nonzero result, as the
+workflow does.
+If setup or report verification failed, `.relay-take.failed` records the reason.
+Verification also fails if a report reached `reports.log` after the take showed it.
+The workflow includes this failure in the take's VHS log and job summary, and adds
+`relay.log`, `relay.stdout.log` and `reports.log` to the artifact's `logs/`.
+
 After recording, run `wip down` and `wip sandbox destroy demo` (and
 `wip sandbox destroy scanner` / `wip sandbox destroy target` after the security
-scan take) with the fixture installed. Remove the unused `wip-tapes-src` volume
+scan take, `wip sandbox destroy reporter` after the sandbox relay take) with the
+fixture installed. Remove the unused `wip-tapes-src` volume
 with the backend's volume management commands once all fixture containers have
 been removed.
 
@@ -244,8 +281,10 @@ the command list,
 manual ends with `downloaded N manual page(s) to %LOCALAPPDATA%\wip\manual`, stop ends
 with `wip ps` showing both containers `exited`, restart ends with both `running`, down
 ends with both `not found`, exec prints `message.txt` and then `original`, run shows
-`not found` for both containers and then `original`, and dispatch prints
-`hello from the container` twice.
+`not found` for both containers and then `original`, dispatch prints
+`hello from the container` twice, and sandbox relay ends with four `reports.log` lines
+for `demo-pane  wip:reporter  demo` in the order `working`, `blocked`, `working`, `idle`.
+Retake it if a line is missing: the relay restarts its FIFO reader after every report.
 
 ## Retake after a behavior change
 
@@ -273,6 +312,7 @@ ends with both `not found`, exec prints `message.txt` and then `original`, run s
 | wip-exec | wip exec | ls and cat /app/message.txt in the running app |
 | wip-run | wip run | ps with nothing running, then cat /app/message.txt in a fresh container |
 | wip-dispatch | wip dispatch | dispatch hello, then the same interaction as wip hello |
+| wip-sandbox-relay | wip sandbox relay | a scripted agent reports working, blocked, working and idle through the relay to a stub upstream |
 
 When a command or output changes, edit the corresponding tape in this table.
 Check flags in `src/Wip.Cli/Program.cs` and behavior in

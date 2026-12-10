@@ -16,7 +16,7 @@ public class WikiTapeTests
         "getting-started", "wip-up", "wip-build", "wip-shell", "wip-logs", "wip-sync", "wip-sandbox", "wip-security-scan",
         "wip-init", "wip-ps", "wip-config", "wip-volume", "wip-doctor",
         "wip-version", "wip-help", "wip-manual", "wip-stop", "wip-restart", "wip-down", "wip-exec", "wip-run",
-        "wip-dispatch",
+        "wip-dispatch", "wip-sandbox-relay",
     ];
 
     // Settings the tapes share with docs/demo.tape so every recording looks the same.
@@ -28,10 +28,12 @@ public class WikiTapeTests
     // docs/tapes ships in a public repository and the wiki links straight to its raw URLs.
     // The tracker's name comes from PrivateTrackerReferenceTests rather than being written
     // here: that test searches every tracked file for it, and this repository is public, so
-    // the name is assembled at run time instead of appearing in any file.
+    // the name is assembled at run time instead of appearing in any file. The relay and its
+    // Herdr upstream are public features that the wip-sandbox-relay take shows, so their names
+    // are not markers.
     private static readonly string[] PrivateMarkers =
     [
-        "herdr", "relay", "worktrees", PrivateTrackerReferenceTests.PrivateTracker,
+        "worktrees", PrivateTrackerReferenceTests.PrivateTracker,
         "claude-main", "codex1", "agy3",
         @"c:\users", "c:/users", "/home/", "/root/",
     ];

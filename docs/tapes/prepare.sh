@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Run in a disposable recording directory containing docs/tapes.
 set -euo pipefail
+# Name the command that stopped the prep: the workflow keeps only this script's output.
+# No -E: inherited into subshells, the trap would report one failure twice.
+trap 'status=$?; printf "prepare.sh: line %s exited %s: %s\n" "$LINENO" "$status" "$BASH_COMMAND" >&2' ERR
 slug=${1:?Usage: bash docs/tapes/prepare.sh SLUG}
-slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch)
+slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch wip-sandbox-relay)
 if [[ $slug == --list ]]; then
   printf '%s\n' "${slugs[@]}"
   exit 0
@@ -15,10 +18,27 @@ if [[ ! -f .wip-tapes-recording ]]; then
   echo 'Create .wip-tapes-recording in a disposable recording directory first.' >&2
   exit 1
 fi
+# A wip-sandbox-relay take that did not reach its hidden teardown leaves the stub and the
+# relay running, and the relay's lock would refuse the next take's relay.
+# Other takes do not use the relay, so a failed stop only stops the relay take.
+if [[ -f .relay-take.pids ]] &&
+  ! powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Stop; then
+  if [[ $slug == wip-sandbox-relay ]]; then
+    echo 'Could not stop the previous relay take; see the error above.' >&2
+    exit 1
+  fi
+  echo 'Could not stop the previous relay take; continuing, because this take does not use it.' >&2
+fi
+# The take runs the real shim from this repository; copy it beside docs/ (README.md).
+# Checked before the warmup, which takes minutes on a cold host.
+if [[ $slug == wip-sandbox-relay && ! -f scripts/herdr-report ]]; then
+  echo 'Copy scripts/herdr-report into the recording directory first.' >&2
+  exit 1
+fi
 if [[ -f wip.yml ]]; then
   # Missing containers or sandboxes must not prevent the next take.
   wip down || true
-  for sandbox in demo scanner target; do
+  for sandbox in demo scanner target reporter; do
     if grep -q "^  - name: ${sandbox}$" wip.yml; then
       wip sandbox destroy "$sandbox" || true
     fi
@@ -120,5 +140,24 @@ EOF
       sleep 2
     done
     printf 'http://%s:8080/\n' "$target_ip" > .target-url
+    ;;
+  wip-sandbox-relay)
+    rm -f reports.log relay.log relay.stdout.log .report-stub.ready .relay-take.failed .relay-take.shown
+    cat >> wip.yml <<'EOF'
+  - name: reporter
+    image: wip-tapes-app:latest
+    report_relay: true
+EOF
+    cp wip.yml recording.yml
+    wip sandbox create reporter
+    # Each file goes in as a base64 argument, with Windows line endings removed.
+    # MSYS_NO_PATHCONV stops Git Bash from rewriting the /tmp paths for the native wip.exe.
+    for pair in scripts/herdr-report:/tmp/herdr-report docs/tapes/demo-agent.sh:/tmp/demo-agent; do
+      b64=$(tr -d '\r' < "${pair%%:*}" | base64 -w0)
+      MSYS_NO_PATHCONV=1 wip sandbox exec reporter -- \
+        sh -c 'printf %s "$1" | base64 -d > "$2" && chmod 755 "$2"' sh "$b64" "${pair#*:}"
+    done
+    MSYS_NO_PATHCONV=1 wip sandbox exec reporter -- test -x /tmp/herdr-report
+    MSYS_NO_PATHCONV=1 wip sandbox exec reporter -- test -x /tmp/demo-agent
     ;;
 esac
