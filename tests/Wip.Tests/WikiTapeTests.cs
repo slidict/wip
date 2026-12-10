@@ -1,4 +1,6 @@
 using System.Text.RegularExpressions;
+using Wip.Configuration;
+using Wip.Yaml;
 
 namespace Wip.Tests;
 
@@ -16,8 +18,11 @@ public class WikiTapeTests
         "getting-started", "wip-up", "wip-build", "wip-shell", "wip-logs", "wip-sync", "wip-sandbox", "wip-security-scan",
         "wip-init", "wip-ps", "wip-config", "wip-volume", "wip-doctor",
         "wip-version", "wip-help", "wip-manual", "wip-stop", "wip-restart", "wip-down", "wip-exec", "wip-run",
-        "wip-dispatch", "wip-sandbox-relay",
+        "wip-dispatch", "wip-sandbox-relay", "wip-help-ai", "wip-init-ai",
     ];
+
+    // Takes that run Ollama and wip inside the llm sandbox of docs/tapes/llm.yml.
+    public static readonly string[] LocalAiSlugs = ["wip-help-ai", "wip-init-ai"];
 
     // Settings the tapes share with docs/demo.tape so every recording looks the same.
     private static readonly string[] SharedSettings =
@@ -41,6 +46,8 @@ public class WikiTapeTests
     private static string TapesDirectory { get; } = FindTapesDirectory();
 
     public static IEnumerable<object[]> SlugCases => Slugs.Select(slug => new object[] { slug });
+
+    public static IEnumerable<object[]> LocalAiSlugCases => LocalAiSlugs.Select(slug => new object[] { slug });
 
     public static IEnumerable<object[]> PublicFileCases =>
         Directory.EnumerateFiles(TapesDirectory)
@@ -163,6 +170,55 @@ public class WikiTapeTests
         {
             Assert.Contains(slug, ReadFile(Path.Combine(TapesDirectory, "prepare.sh")));
         }
+    }
+
+    /// <summary>
+    /// The local AI takes record a model answering with no way out: the model is fetched by
+    /// llm-pull through the egress gateway, and llm, where Ollama and wip run, is on an
+    /// internal network with CPU and memory limits. The fixture loads through the same
+    /// parser and validation as any wip.yml.
+    /// </summary>
+    [Fact]
+    public void LocalAiFixtureKeepsTheRunningSandboxOffline()
+    {
+        var path = Path.Combine(TapesDirectory, "llm.yml");
+        var resources = new Config(YamlLoader.LoadText(ReadFile(path), allowAliases: false, path), path).SandboxResources;
+        var networks = resources.Networks.ToDictionary(network => network.Name);
+        var volume = Assert.Single(resources.Volumes);
+        Assert.Equal("llm-models", volume.Name);
+        Assert.True(volume.Persistent);
+
+        var pull = Assert.Single(resources.Sandboxes, sandbox => sandbox.Name == "llm-pull");
+        Assert.False(networks[pull.Network!].Internal);
+        Assert.NotNull(networks[pull.Network!].Egress);
+        Assert.Equal(["llm-models"], pull.Volumes);
+
+        var llm = Assert.Single(resources.Sandboxes, sandbox => sandbox.Name == "llm");
+        Assert.True(networks[llm.Network!].Internal);
+        Assert.Equal(["llm-models"], llm.Volumes);
+        Assert.Equal(new SandboxResources("2", 2_000_000_000, "4g", 4L * 1024 * 1024 * 1024), llm.Resources);
+
+        // prepare.sh checks the same values in the inspect output.
+        var prepare = ReadFile(Path.Combine(TapesDirectory, "prepare.sh"));
+        Assert.Contains("$nano_cpus != 2000000000 || $memory != 4294967296", prepare);
+    }
+
+    [Theory]
+    [MemberData(nameof(LocalAiSlugCases))]
+    public void LocalAiTapeAsksThePreparedModelInsideTheSandbox(string slug)
+    {
+        var model = Regex.Match(ReadFile(Path.Combine(TapesDirectory, "prepare.sh")), "^llm_model=(\\S+)$", RegexOptions.Multiline);
+        Assert.True(model.Success, "docs/tapes/prepare.sh sets no llm_model");
+        var tape = ReadTape(slug);
+        Assert.Contains("Type \"wip sandbox exec --interactive llm -- bash --norc\"", tape);
+        Assert.Contains($"WIP_AI_BASE_URL=http://localhost:11434/v1 WIP_AI_MODEL={model.Groups[1].Value}\"", tape);
+        // Every visible wip command inside the sandbox is bounded.
+        var inside = Regex.Matches(tape, "^Type.*\\bwip (help|init)\\b.*$", RegexOptions.Multiline);
+        Assert.NotEmpty(inside);
+        Assert.All(inside, line => Assert.Contains("timeout --foreground ", line.Value));
+        // llm-take.sh verify reads the exit status the hidden teardown leaves behind.
+        var hidden = tape[tape.LastIndexOf("\nHide\n", StringComparison.Ordinal)..];
+        Assert.Contains("echo $? > /tmp/take.status; exit", hidden);
     }
 
     // GIFs are binary assets: their presence is checked above, never their bytes as text.
