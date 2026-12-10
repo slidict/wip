@@ -9,8 +9,9 @@ report() {
 
 report working 1 'started the task'
 echo 'demo agent: working on the task'
-sleep 1
+sleep 3
 report blocked 2 'approval needed for make clean'
+sleep 3
 printf 'demo agent: run "make clean"? [y/N] '
 read -r answer
 case $answer in
@@ -23,6 +24,6 @@ case $answer in
 esac
 report working 3 'approved'
 echo 'demo agent: approved, continuing'
-sleep 1
+sleep 3
 echo 'demo agent: done'
 report idle 4 'finished'

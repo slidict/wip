@@ -258,6 +258,9 @@ jobs:
               printf '\n' >> "$vhs_log"
               log_take_processes >> "$vhs_log"
               stop_take_processes
+              if [[ $slug == wip-sandbox-relay ]]; then
+                powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Stop >> "$vhs_log" 2>&1 || true
+              fi
               if (( status == 124 || status == 137 )); then
                 printf '\nStopped: the take exceeded its %s-second limit.\n' \
                   "$TAKE_TIMEOUT_SECONDS" >> "$vhs_log"
@@ -266,6 +269,11 @@ jobs:
                 failures+=("$slug (vhs)")
               fi
               continue
+            fi
+            # VHS can succeed even when a command typed into its shell fails.
+            if [[ $slug == wip-sandbox-relay ]] &&
+              ! powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Verify >> "$vhs_log" 2>&1; then
+              failures+=("$slug (relay verification)")
             fi
             if [[ ! -s docs/tapes/$slug.gif ]]; then
               printf '\nRecording did not produce a nonempty GIF.\n' >> "$vhs_log"

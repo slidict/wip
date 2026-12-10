@@ -18,10 +18,7 @@ fi
 # A wip-sandbox-relay take that did not reach its hidden teardown leaves the stub and the
 # relay running, and the relay's lock would refuse the next take's relay.
 if [[ -f .relay-take.pids ]]; then
-  while read -r pid; do
-    taskkill //F //T //PID "${pid%$'\r'}" > /dev/null 2>&1 || true
-  done < .relay-take.pids
-  rm -f .relay-take.pids
+  powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Stop
 fi
 if [[ -f wip.yml ]]; then
   # Missing containers or sandboxes must not prevent the next take.
@@ -135,7 +132,7 @@ EOF
       echo 'Copy scripts/herdr-report into the recording directory first.' >&2
       exit 1
     fi
-    rm -f reports.log relay.log .report-stub.ready
+    rm -f reports.log relay.log .report-stub.ready .relay-take.failed
     cat >> wip.yml <<'EOF'
   - name: reporter
     image: wip-tapes-app:latest

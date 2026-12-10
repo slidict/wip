@@ -229,6 +229,16 @@ any changed source assets. Wiki pages reference the committed GIFs through
 
 `![wip up demo](https://raw.githubusercontent.com/slidict/wip/main/docs/tapes/wip-up.gif)`
 
+After the sandbox relay take, stop the hidden stub and relay before destroying
+`reporter`. Run this from the recording directory even if VHS was interrupted:
+
+```bash
+powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Stop
+```
+
+If setup or report verification failed, `.relay-take.failed` records the reason.
+The workflow includes this failure in the take's VHS log and job summary.
+
 After recording, run `wip down` and `wip sandbox destroy demo` (and
 `wip sandbox destroy scanner` / `wip sandbox destroy target` after the security
 scan take, `wip sandbox destroy reporter` after the sandbox relay take) with the

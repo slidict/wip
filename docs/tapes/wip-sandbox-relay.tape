@@ -14,10 +14,10 @@ Set Padding 20
 Set TypingSpeed 60ms
 
 Hide
-Type@0ms "function global:prompt { '$ ' }; powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1; Clear-Host"
+Type@0ms "function global:prompt { '$ ' }; powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1; if ($LASTEXITCODE -eq 0) { Clear-Host }"
 Enter
-# Margin for starting the stub and for the relay to create the FIFO (not yet measured).
-Sleep 30s
+# Allow 30 s for the stub, 60 s for the FIFO, and time for the last probe and startup.
+Sleep 120s
 Show
 
 Type@20ms "# Running in the background: wip sandbox relay reporter, with a stub upstream"
@@ -27,17 +27,17 @@ Sleep 1s
 Type "wip sandbox exec --interactive reporter -- /tmp/demo-agent"
 Enter
 # The agent reports working, then blocked, and waits for approval.
-Sleep 4s
+Sleep 12s
 
 Type "y"
 Enter
-Sleep 3s
+Sleep 9s
 
 Type "Get-Content reports.log"
 Enter
 Sleep 3s
 
 Hide
-Type@0ms "powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Stop"
+Type@0ms "powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Verify"
 Enter
-Sleep 3s
+Sleep 5s
