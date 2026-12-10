@@ -17,7 +17,10 @@ wip 2.14.0 and WSLC 3.0.5. The `wip-doctor` take was recorded by the
 `wip-manual`, `wip-stop`, `wip-restart`, `wip-down`, `wip-exec`, `wip-run`,
 and `wip-dispatch` takes were also recorded by the **Record tapes** workflow
 with wip 2.15.0 built from the recorded commit (VHS 0.12.1, ttyd 1.7.3,
-FFmpeg 9.0.2). Install the recording tools from the
+FFmpeg 9.0.2). The `wip-sandbox-relay` take was recorded by the **Record tapes**
+workflow with wip 2.16.0 built from the recorded commit (VHS 0.12.1, ttyd 1.7.3,
+FFmpeg 9.0.2). It needs wip 2.11.0 or newer: older versions reject the
+`report_relay:` key and have no `wip sandbox relay`. Install the recording tools from the
 [VHS instructions](https://github.com/charmbracelet/vhs#installation),
 [ttyd releases](https://github.com/tsl0922/ttyd/releases), and
 [FFmpeg downloads](https://ffmpeg.org/download.html).
@@ -211,7 +214,7 @@ above does). Its hidden setup runs `relay-take.ps1`, which starts `report-stub.p
 random named pipe in place of Herdr and `wip sandbox relay reporter --upstream` against
 that pipe, each in a hidden console, with `HERDR_PANE_ID` set to `demo-pane`. The stub
 answers like Herdr and appends one line per report to `reports.log`; the relay logs to
-`relay.log`. The scripted agent, labelled `demo`, reports through the real shim, waits
+`relay.log` (standard output goes to `relay.stdout.log`). The scripted agent, labelled `demo`, reports through the real shim, waits
 for approval, and the take types `y`. The hidden teardown stops the stub and the relay;
 preparation also stops them if an earlier take did not reach its teardown. The upstream
 is a stub, so the take shows wip's side of the reporting path, not Herdr's display.
@@ -237,7 +240,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -S
 ```
 
 If setup or report verification failed, `.relay-take.failed` records the reason.
-The workflow includes this failure in the take's VHS log and job summary.
+Verification also fails if a report reached `reports.log` after the take showed it.
+The workflow includes this failure in the take's VHS log and job summary, and adds
+`relay.log`, `relay.stdout.log` and `reports.log` to the artifact's `logs/`.
 
 After recording, run `wip down` and `wip sandbox destroy demo` (and
 `wip sandbox destroy scanner` / `wip sandbox destroy target` after the security
