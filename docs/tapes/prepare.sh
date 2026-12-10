@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run in a disposable recording directory containing docs/tapes.
-set -Eeuo pipefail
+set -euo pipefail
 # Name the command that stopped the prep: the workflow keeps only this script's output.
+# No -E: inherited into subshells, the trap would report one failure twice.
 trap 'status=$?; printf "prepare.sh: line %s exited %s: %s\n" "$LINENO" "$status" "$BASH_COMMAND" >&2' ERR
 slug=${1:?Usage: bash docs/tapes/prepare.sh SLUG}
 slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch wip-sandbox-relay)
@@ -19,8 +20,20 @@ if [[ ! -f .wip-tapes-recording ]]; then
 fi
 # A wip-sandbox-relay take that did not reach its hidden teardown leaves the stub and the
 # relay running, and the relay's lock would refuse the next take's relay.
-if [[ -f .relay-take.pids ]]; then
-  powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Stop
+# Other takes do not use the relay, so a failed stop only stops the relay take.
+if [[ -f .relay-take.pids ]] &&
+  ! powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Stop; then
+  if [[ $slug == wip-sandbox-relay ]]; then
+    echo 'Could not stop the previous relay take; see the error above.' >&2
+    exit 1
+  fi
+  echo 'Could not stop the previous relay take; continuing, because this take does not use it.' >&2
+fi
+# The take runs the real shim from this repository; copy it beside docs/ (README.md).
+# Checked before the warmup, which takes minutes on a cold host.
+if [[ $slug == wip-sandbox-relay && ! -f scripts/herdr-report ]]; then
+  echo 'Copy scripts/herdr-report into the recording directory first.' >&2
+  exit 1
 fi
 if [[ -f wip.yml ]]; then
   # Missing containers or sandboxes must not prevent the next take.
@@ -129,12 +142,7 @@ EOF
     printf 'http://%s:8080/\n' "$target_ip" > .target-url
     ;;
   wip-sandbox-relay)
-    # The take runs the real shim from this repository; copy it beside docs/ (README.md).
-    if [[ ! -f scripts/herdr-report ]]; then
-      echo 'Copy scripts/herdr-report into the recording directory first.' >&2
-      exit 1
-    fi
-    rm -f reports.log relay.log .report-stub.ready .relay-take.failed
+    rm -f reports.log relay.log relay.stdout.log .report-stub.ready .relay-take.failed .relay-take.shown
     cat >> wip.yml <<'EOF'
   - name: reporter
     image: wip-tapes-app:latest
