@@ -1,5 +1,7 @@
 using System.Text.RegularExpressions;
 using Wip.Configuration;
+using Wip.Execution;
+using Wip.Platform;
 using Wip.Yaml;
 
 namespace Wip.Tests;
@@ -203,6 +205,28 @@ public class WikiTapeTests
         Assert.Contains("$nano_cpus != 2000000000 || $memory != 4294967296", prepare);
     }
 
+    /// <summary>
+    /// prepare.sh builds the llm image with <c>wip build</c>, which starts from the primary
+    /// container's settings: without <c>container:</c> and its dependencies entry it stops
+    /// before calling the backend. This follows CliContext.Build up to the wslc command line.
+    /// </summary>
+    [Fact]
+    public void LocalAiFixtureBuildsTheImageItsSandboxesRun()
+    {
+        var path = Path.Combine(TapesDirectory, "llm.yml");
+        var config = new Config(YamlLoader.LoadText(ReadFile(path), allowAliases: false, path), path);
+        var settings = Assert.IsType<OrderedDictionary<string, object?>>(config.Command("build"));
+        Assert.Equal("llm-context", settings["context"]);
+
+        // CliContext.StageAndBuild hands wslc the staged context as ".".
+        var staged = RubyValue.Merge(settings, null);
+        staged["context"] = ".";
+        var command = new CommandBuilder("wslc.exe", config, new BuildEnvironment()).Build(staged, []);
+
+        Assert.Equal(["wslc.exe", "build", "-t", "wip-tapes-llm:latest", "."], command);
+        Assert.All(config.SandboxResources.Sandboxes, sandbox => Assert.Equal("wip-tapes-llm:latest", sandbox.Image));
+    }
+
     [Theory]
     [MemberData(nameof(LocalAiSlugCases))]
     public void LocalAiTapeAsksThePreparedModelInsideTheSandbox(string slug)
@@ -237,6 +261,15 @@ public class WikiTapeTests
                 !text.Contains(PrivateMarkers[position], StringComparison.OrdinalIgnoreCase),
                 $"docs/tapes/{name} contains private marker #{position}, which the wiki serves as a raw URL.");
         }
+    }
+
+    private sealed class BuildEnvironment : IEnvironment
+    {
+        public bool IsInteractive => false;
+
+        public bool IsWsl2 => true;
+
+        public string Architecture => "linux/amd64";
     }
 
     private static string ReadTape(string slug) => ReadFile(Path.Combine(TapesDirectory, $"{slug}.tape"));

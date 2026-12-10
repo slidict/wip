@@ -5,6 +5,15 @@
 version: 1
 resource_namespace: wip-tapes
 
+# wip build starts from the primary container's settings, so it needs container: and its
+# dependencies entry. Nothing in these takes runs wip up, so that container never starts;
+# the sandboxes below are what run.
+mode: container
+container: wip-tapes-llm
+dependencies:
+  wip-tapes-llm:
+    image: wip-tapes-llm:latest
+
 commands:
   build:
     context: llm-context
