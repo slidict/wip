@@ -1,0 +1,41 @@
+# Fixture of the local AI takes (wip-help-ai, wip-init-ai). prepare.sh installs it as
+# wip.yml for them and builds llm-context/ (llm.Dockerfile) with wip build.
+# llm-pull fetches the model through an egress gateway and is removed before llm starts.
+# llm runs Ollama and wip on an internal network only, with CPU and memory limits.
+version: 1
+resource_namespace: wip-tapes
+
+commands:
+  build:
+    context: llm-context
+    tag: wip-tapes-llm:latest
+
+volumes:
+  - name: llm-models
+    persistent: true
+    mount: /models
+
+networks:
+  - name: llm-egress
+    internal: false
+    egress:
+      subnet: 10.231.0.0/24
+      uplink_subnet: 10.231.1.0/24
+      dns: [1.1.1.1, 1.0.0.1]
+      public_address:
+        discovery: [https://api.ipify.org]
+  - name: llm-internal
+    internal: true
+
+sandboxes:
+  - name: llm-pull
+    image: wip-tapes-llm:latest
+    network: llm-egress
+    volumes: [llm-models]
+  - name: llm
+    image: wip-tapes-llm:latest
+    network: llm-internal
+    volumes: [llm-models]
+    resources:
+      cpus: '2'
+      memory: 4g

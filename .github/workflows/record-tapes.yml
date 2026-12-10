@@ -78,6 +78,16 @@ jobs:
           --runtime win-x64 --no-restore
           --output artifacts/win-x64
 
+      # The local AI takes run wip inside a Linux sandbox. Native AOT does not cross-compile
+      # from Windows to Linux, so this build is self-contained instead.
+      - name: Publish the Linux wip for the local AI takes
+        run: >
+          dotnet publish src/Wip.Cli/Wip.Cli.csproj
+          --configuration Release
+          --runtime linux-x64 --self-contained --no-restore
+          -p:PublishAot=false -p:PublishSingleFile=true
+          --output artifacts/linux-x64
+
       - name: Add wip.exe to PATH
         shell: pwsh
         run: Add-Content -Path $env:GITHUB_PATH -Value (Resolve-Path artifacts/win-x64).Path
@@ -168,6 +178,17 @@ jobs:
               fi
             done
           }
+          # The local AI takes leave sandboxes, a volume and networks: remove them whatever
+          # happened, and keep what the cleanup removed beside the take's logs. Run from
+          # C:/wip-demo.
+          finish_llm_take() {
+            if ! bash docs/tapes/llm-take.sh cleanup; then
+              failures+=("$slug (llm cleanup)")
+            fi
+            if [[ -f llm-cleanup.log ]]; then
+              cp llm-cleanup.log "$artifact/logs/$slug.llm-cleanup.log"
+            fi
+          }
           artifact="$(cygpath -u "$RUNNER_TEMP")/tapes"
           mkdir -p "$artifact/gifs" "$artifact/logs" C:/wip-demo/docs
 
@@ -232,6 +253,9 @@ jobs:
           # The wip-sandbox-relay take installs the shim from this repository in its sandbox.
           mkdir -p C:/wip-demo/scripts
           cp scripts/herdr-report C:/wip-demo/scripts/
+          # The local AI takes build their image from the Linux wip published above.
+          mkdir -p C:/wip-demo/linux-x64
+          cp artifacts/linux-x64/wip C:/wip-demo/linux-x64/
           cd C:/wip-demo
           touch .wip-tapes-recording
           # Copies from the checkout must not count as successful recordings.
@@ -260,6 +284,9 @@ jobs:
                 failures+=("$slug (prepare)")
               fi
               printf 'Skipped because preparation failed.\n' > "$vhs_log"
+              if [[ $slug == wip-*-ai ]]; then
+                finish_llm_take
+              fi
               continue
             fi
             # A take that hangs (VHS once waited two hours for its browser) must not use up
@@ -274,6 +301,9 @@ jobs:
               if [[ $slug == wip-sandbox-relay ]]; then
                 powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Stop >> "$vhs_log" 2>&1 || true
                 collect_relay_take
+              fi
+              if [[ $slug == wip-*-ai ]]; then
+                finish_llm_take
               fi
               if (( status == 124 || status == 137 )); then
                 printf '\nStopped: the take exceeded its %s-second limit.\n' \
@@ -291,6 +321,12 @@ jobs:
             fi
             if [[ $slug == wip-sandbox-relay ]]; then
               collect_relay_take
+            fi
+            if [[ $slug == wip-*-ai ]]; then
+              if ! bash docs/tapes/llm-take.sh verify "$slug" >> "$vhs_log" 2>&1; then
+                failures+=("$slug (llm verification)")
+              fi
+              finish_llm_take
             fi
             if [[ ! -s docs/tapes/$slug.gif ]]; then
               printf '\nRecording did not produce a nonempty GIF.\n' >> "$vhs_log"

@@ -5,7 +5,9 @@ set -euo pipefail
 # No -E: inherited into subshells, the trap would report one failure twice.
 trap 'status=$?; printf "prepare.sh: line %s exited %s: %s\n" "$LINENO" "$status" "$BASH_COMMAND" >&2' ERR
 slug=${1:?Usage: bash docs/tapes/prepare.sh SLUG}
-slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch wip-sandbox-relay)
+slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch wip-sandbox-relay wip-help-ai wip-init-ai)
+# The local AI takes ask this model; their tapes export the same name as WIP_AI_MODEL.
+llm_model=qwen2.5:0.5b
 if [[ $slug == --list ]]; then
   printf '%s\n' "${slugs[@]}"
   exit 0
@@ -35,6 +37,20 @@ if [[ $slug == wip-sandbox-relay && ! -f scripts/herdr-report ]]; then
   echo 'Copy scripts/herdr-report into the recording directory first.' >&2
   exit 1
 fi
+# A local AI take whose cleanup did not finish leaves its sandboxes, volume and networks.
+# Only the local AI takes need them gone, as for the relay above.
+if [[ -f .llm-take ]] && ! bash docs/tapes/llm-take.sh cleanup; then
+  if [[ $slug == wip-*-ai ]]; then
+    echo 'Could not clean up the previous local AI take; see llm-cleanup.log.' >&2
+    exit 1
+  fi
+  echo 'Could not clean up the previous local AI take; continuing, because this take does not use it.' >&2
+fi
+# The local AI takes run a Linux build of wip inside their sandbox (README.md).
+if [[ $slug == wip-*-ai && ! -f linux-x64/wip ]]; then
+  echo 'Copy a linux-x64 build of wip to linux-x64/wip in the recording directory first.' >&2
+  exit 1
+fi
 if [[ -f wip.yml ]]; then
   # Missing containers or sandboxes must not prevent the next take.
   wip down || true
@@ -43,6 +59,78 @@ if [[ -f wip.yml ]]; then
       wip sandbox destroy "$sandbox" || true
     fi
   done
+fi
+# The local AI takes use their own fixture and image, and none of the stack warmed below.
+if [[ $slug == wip-*-ai ]]; then
+  # Git Bash would rewrite the container paths below for the native wip.exe.
+  export MSYS_NO_PATHCONV=1
+  # From here, llm-take.sh cleanup removes what this take creates, even if prep fails.
+  touch .llm-take
+  rm -f llm-cleanup.log
+  cp docs/tapes/llm.yml llm.yml
+  cp llm.yml wip.yml
+  rm -rf llm-context
+  mkdir -p llm-context
+  cp docs/tapes/llm.Dockerfile llm-context/Dockerfile
+  cp linux-x64/wip llm-context/wip
+  timeout 900 wip build
+
+  # Waits until ollama serve, the image's command, answers inside the sandbox.
+  wait_for_ollama() {
+    local deadline=$(( SECONDS + $2 ))
+    until timeout 30 wip sandbox exec --timeout 20 "$1" -- ollama list > /dev/null 2>&1; do
+      if (( SECONDS >= deadline )); then
+        echo "ollama serve in $1 did not answer within $2 seconds" >&2
+        return 1
+      fi
+      sleep 2
+    done
+  }
+
+  # Fetch the model through the egress gateway into the persistent volume, then remove
+  # the only sandbox that can reach the internet.
+  timeout 600 wip sandbox create llm-pull
+  wait_for_ollama llm-pull 120
+  timeout 960 wip sandbox exec --timeout 900 llm-pull -- ollama pull "$llm_model"
+  echo "check: llm-pull fetched $llm_model through the egress gateway"
+  timeout 300 wip sandbox destroy llm-pull
+  echo 'check: llm-pull destroyed before llm starts'
+
+  # Run Ollama on the internal network only, with the declared limits.
+  timeout 600 wip sandbox create llm
+  wait_for_ollama llm 120
+  timeout 60 wip sandbox exec --timeout 30 llm -- ollama list | grep -F "$llm_model"
+  # The API answers on loopback, so a failing curl below is the network, not the exec path.
+  timeout 60 wip sandbox exec --timeout 30 llm -- curl -sSf -o /dev/null http://127.0.0.1:11434/api/version
+  echo 'check: Ollama answers on loopback inside llm'
+  for url in https://registry.ollama.ai/v2/ http://1.1.1.1/; do
+    status=0
+    timeout 60 wip sandbox exec --timeout 30 llm -- curl -sS --max-time 10 -o /dev/null "$url" || status=$?
+    # curl: 6 could not resolve, 7 could not connect, 28 timed out.
+    case $status in
+      6|7|28) echo "check: egress from llm to $url failed (curl exit $status), as required" ;;
+      0)
+        echo "check failed: llm reached $url" >&2
+        exit 1
+        ;;
+      *)
+        echo "check failed: the egress check for $url ended with $status, not a network error" >&2
+        exit 1
+        ;;
+    esac
+  done
+  container=$(timeout 60 wip sandbox status llm | cut -f3 | tr -d '\r')
+  inspect=$(timeout 60 wslc inspect --type container --format json "$container" | tr -d '\r')
+  nano_cpus=$(grep -o '"NanoCpus": *[0-9]*' <<< "$inspect" | grep -o '[0-9]*$' | head -n 1 || true)
+  memory=$(grep -o '"Memory": *[0-9]*' <<< "$inspect" | grep -o '[0-9]*$' | head -n 1 || true)
+  echo "check: inspect of llm shows NanoCpus=${nano_cpus:-none} Memory=${memory:-none}"
+  if [[ $nano_cpus != 2000000000 || $memory != 4294967296 ]]; then
+    echo 'check failed: llm must show cpus 2 (2000000000) and memory 4g (4294967296)' >&2
+    exit 1
+  fi
+  # Load the model now, so the visible request does not include loading it.
+  timeout 360 wip sandbox exec --timeout 300 llm -- ollama run "$llm_model" 'Reply with OK.' > /dev/null
+  exit 0
 fi
 mkdir -p context/payload source
 cp docs/tapes/Dockerfile context/Dockerfile
