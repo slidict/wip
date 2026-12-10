@@ -7,6 +7,11 @@ $pids = Join-Path $recordingDir '.relay-take.pids'
 $failure = Join-Path $recordingDir '.relay-take.failed'
 $log = Join-Path $recordingDir 'reports.log'
 $ready = Join-Path $recordingDir '.report-stub.ready'
+# The tape writes here when its visible Get-Content of reports.log started (UTC ticks).
+$shown = Join-Path $recordingDir '.relay-take.shown'
+$relayLog = Join-Path $recordingDir 'relay.log'
+$relayOut = Join-Path $recordingDir 'relay.stdout.log'
+$relayIn = Join-Path $recordingDir '.relay-take.stdin'
 
 function Stop-RelayTake {
     if (-not (Test-Path -LiteralPath $pids)) { return }
@@ -20,7 +25,8 @@ function Stop-RelayTake {
         if ($startTicks -ne [long] $Matches[2] -or $process.HasExited) { continue }
         # /T also stops the relay's backend exec that reads the FIFO.
         & { $ErrorActionPreference = 'Continue'; taskkill.exe /F /T /PID $process.Id 2>&1 | Out-Null }
-        if ($LASTEXITCODE -ne 0 -and -not $process.HasExited) {
+        # taskkill returns before the process is gone, and /T fails when a child exits mid-walk.
+        if (-not $process.WaitForExit(5000)) {
             $process.Id
         }
     }
@@ -50,6 +56,12 @@ if ($Verify) {
         if (($states -join ' ') -cne 'working blocked working idle') {
             throw "reports.log must contain working, blocked, working, idle in order; found: $($states -join ' ')"
         }
+        # A report written after the visible Get-Content passes the check above but is not in the GIF.
+        if (-not (Test-Path -LiteralPath $shown)) { throw 'the take did not record when it showed reports.log' }
+        $shownAt = [long] (Get-Content -LiteralPath $shown -Raw).Trim()
+        if ((Get-Item -LiteralPath $log).LastWriteTimeUtc.Ticks -ge $shownAt) {
+            throw 'a report reached reports.log after the take showed it'
+        }
     }
     catch {
         Set-Content -LiteralPath $failure -Value $_.Exception.Message
@@ -64,7 +76,7 @@ if ($Verify) {
 Set-Content -LiteralPath $failure -Value 'the relay take setup did not finish'
 try {
     Stop-RelayTake
-    foreach ($path in $log, $ready) {
+    foreach ($path in $log, $ready, $shown, $relayLog, $relayOut) {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
     }
     # The relay stamps every report with this pane; the stub shows it.
@@ -85,16 +97,22 @@ try {
     }
 
     $wip = (Get-Command wip.exe -CommandType Application | Select-Object -First 1).Source
-    $relayLog = Join-Path $recordingDir 'relay.log'
-    # A hidden console keeps the relay's backend exec away from the keys typed for the demo.
+    # Start-Process hands a redirected child this shell's other std handles, which are the
+    # recorded console: redirect all three so the relay's execs neither read the keys typed
+    # for the demo nor write into the recording.
+    [IO.File]::WriteAllText($relayIn, '')
     $relay = Start-Process -FilePath $wip -WorkingDirectory $recordingDir -WindowStyle Hidden -PassThru `
-        -ArgumentList @('sandbox', 'relay', 'reporter', '--upstream', $pipe) -RedirectStandardError $relayLog
+        -ArgumentList @('sandbox', 'relay', 'reporter', '--upstream', $pipe) `
+        -RedirectStandardInput $relayIn -RedirectStandardOutput $relayOut -RedirectStandardError $relayLog
+    # Without a cached handle, ExitCode is lost once the process exits.
+    $null = $relay.Handle
     Add-Content -LiteralPath $pids -Value "$($relay.Id) $($relay.StartTime.ToUniversalTime().Ticks)"
 
     $deadline = (Get-Date).AddSeconds(60)
     while (-not $relay.HasExited) {
         $probe = Start-Process -FilePath $wip -WorkingDirectory $recordingDir -WindowStyle Hidden -PassThru `
             -ArgumentList @('sandbox', 'exec', 'reporter', '--', 'test', '-p', '/run/wip/report.fifo')
+        $null = $probe.Handle
         $remainingMs = [int] [Math]::Max(0, ($deadline - (Get-Date)).TotalMilliseconds)
         if (-not $probe.WaitForExit($remainingMs)) {
             if (-not $probe.HasExited) {

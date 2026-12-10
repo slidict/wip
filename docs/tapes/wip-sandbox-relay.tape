@@ -38,6 +38,7 @@ Enter
 Sleep 3s
 
 Hide
-Type@0ms "powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Verify"
+# -Verify fails the take if a report reached reports.log after the visible Get-Content.
+Type@0ms "(Get-History | Where-Object CommandLine -eq 'Get-Content reports.log' | Select-Object -Last 1).StartExecutionTime.ToUniversalTime().Ticks | Set-Content .relay-take.shown; powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Verify"
 Enter
 Sleep 5s
