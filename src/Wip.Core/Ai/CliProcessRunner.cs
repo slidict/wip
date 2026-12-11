@@ -138,6 +138,10 @@ internal static class CliProcessRunner
                     Terminate(process, leftovers);
                     Observe(stdin, stdout, stderr);
                 }
+                else
+                {
+                    ClosePipes(process);
+                }
             }
         }
     }
@@ -250,6 +254,14 @@ internal static class CliProcessRunner
         leftovers.Kill();
 
         // Closing our ends unblocks any read still waiting on a pipe a surviving grandchild holds.
+        ClosePipes(process);
+    }
+
+    /// <summary>Closes wip's ends of the pipes. <see cref="Process.Dispose()"/> leaves streams the
+    /// caller has used open, so without this each run would hold its pipe handles until
+    /// finalization.</summary>
+    private static void ClosePipes(Process process)
+    {
         foreach (var close in new Action[]
                  {
                      () => process.StandardOutput.BaseStream.Dispose(),
