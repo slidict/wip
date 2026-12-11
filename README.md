@@ -119,7 +119,9 @@ for the current status.
   `compose.yml` yourself, or bridge to a third-party compose-for-`wslc` tool. See
   [Which mode should you use?](#which-mode-should-you-use) below.
 - **`wip init --ai`** — describe your stack in natural language and get a validated `wip.yml`
-  back, via any local OpenAI-compatible server (Ollama, LM Studio). See
+  back, via any local OpenAI-compatible server (Ollama, LM Studio). Claude Code and Codex CLI
+  providers (`--ai-provider claude|codex`) are built in but stay off until a CLI version is
+  confirmed to run with every tool disabled. See
   [AI-Assisted Initialization](https://github.com/slidict/wip/wiki/AI-Assisted-Initialization).
 - **Healthcheck-aware startup** — under `mode: container` and `mode: compose-native`, `wip up`
   waits for each sidecar's `healthcheck:` to pass before starting the next dependency and the
