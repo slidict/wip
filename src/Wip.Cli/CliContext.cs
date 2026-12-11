@@ -259,7 +259,7 @@ internal sealed partial class CliContext
     /// <summary>Shows the validated candidate and writes it only on an explicit yes.</summary>
     private static int ConfirmAndSave(string path, string? existing, string candidate)
     {
-        Console.WriteLine(candidate);
+        WriteAiText(Console.Out, candidate);
         Console.Error.Write(existing is null
             ? "Save this wip.yml? [y/N] "
             : "Replace the existing wip.yml with this update? [y/N] ");
@@ -377,7 +377,7 @@ internal sealed partial class CliContext
         Log.Info($"asking {model} at {baseUrl}");
         var answer = new LocalAiProvider(baseUrl, model, allowInsecureRemoteHttp: allowRemoteAi)
             .Generate(HelpAiPrompt(asked, manual));
-        Console.WriteLine(answer);
+        WriteAiText(Console.Out, answer);
         return 0;
     }
 
@@ -396,7 +396,7 @@ internal sealed partial class CliContext
         Log.Info($"manual: {manualSource}");
         Log.Info($"asking {provider.DisplayName}");
         var answer = WithCancelKey(token => provider.Generate(HelpAiPrompt(asked, manual), token));
-        Console.WriteLine(answer);
+        WriteAiText(Console.Out, answer);
         return 0;
     }
 
@@ -465,10 +465,20 @@ internal sealed partial class CliContext
         catch (Exception exception) when (exception is OperationCanceledException or WipException &&
                                           cancellation.IsCancellationRequested)
         {
-            Log.Warn("interrupted; nothing was saved");
+            Log.Warn("interrupted");
             throw new ExitException(130);
         }
     }
+
+    /// <summary>
+    /// Prints a model's text. The prompt can carry project files, so the answer may hold escape
+    /// sequences someone planted for the model to repeat (a clipboard write, a cursor move that
+    /// hides part of a wip.yml awaiting approval). Control and format characters other than
+    /// newline and tab are shown escaped, redirected output included: a saved answer is still
+    /// read on a terminal later.
+    /// </summary>
+    internal static void WriteAiText(TextWriter output, string text) =>
+        output.WriteLine(EscapeForTerminal(text.ReplaceLineEndings("\n")));
 
     private static string EndpointDestination(Uri endpoint) =>
         $"{endpoint.Host} ({endpoint.Scheme.ToUpperInvariant()})";

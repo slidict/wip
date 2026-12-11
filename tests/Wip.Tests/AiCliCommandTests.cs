@@ -329,10 +329,49 @@ public class AiCliCommandTests
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
 
-        var exit = Assert.Throws<ExitException>(() => Capture(() => CliContext.ExitOnInterrupt<int>(
-            cancellation, _ => throw new WipException("Claude Code exited with code 130 without an answer"))));
+        var stderr = new StringWriter();
+        var exit = Assert.Throws<ExitException>(() => Capture(() =>
+        {
+            Console.SetError(stderr);
+            return CliContext.ExitOnInterrupt<int>(
+                cancellation, _ => throw new WipException("Claude Code exited with code 130 without an answer"));
+        }));
 
         Assert.Equal(130, exit.Code);
+
+        // Shared by help, which never saves anything, and init.
+        Assert.Contains("interrupted", stderr.ToString());
+        Assert.DoesNotContain("saved", stderr.ToString());
+    }
+
+    /// <summary>A model's text cannot drive the terminal: escape sequences are shown escaped,
+    /// and newlines and tabs are kept.</summary>
+    [Fact]
+    public void AiTextReachesTheTerminalWithItsControlCharactersEscaped()
+    {
+        const string text = "line one\r\n\tline two\u001b]52;c;cGF5bG9hZA==\u0007\u001b[2A\u202e";
+
+        var output = new StringWriter { NewLine = "\n" };
+        CliContext.WriteAiText(output, text);
+
+        Assert.Equal(
+            "line one\n\tline two\\u001b]52;c;cGF5bG9hZA==\\u0007\\u001b[2A\\u202e\n", output.ToString());
+    }
+
+    /// <summary>The answer printed by help --ai goes through the same escaping.</summary>
+    [Fact]
+    public void HelpAiEscapesTheAnswer()
+    {
+        SkipOnWindows();
+        using var fake = new FakeCli("claude", ClaudeOutput("answer\u001b[2Jcleared"));
+        var context = ContextFor(fake, null);
+
+        var (exitCode, stdout, _) = Capture(() => context.HelpAi(
+            null, ["how?"], allowRemoteAi: true, aiProvider: "claude"));
+
+        Assert.Equal(0, exitCode);
+        Assert.DoesNotContain("\u001b", stdout);
+        Assert.Contains("answer\\u001b[2Jcleared", stdout);
     }
 
     [Fact]
