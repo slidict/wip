@@ -149,9 +149,9 @@ jobs:
           TAKE_TIMEOUT_SECONDS: '600'
           # VHS prints each tape command as it runs it. Its browser sometimes never starts
           # (the log stops after the Set lines and chrome.exe stays running): a take that
-          # prints no command within VHS_START_TIMEOUT is stopped and run again, up to
-          # VHS_START_ATTEMPTS times. Nothing in the tape has run then, so its preparation
-          # still holds.
+          # prints no command within VHS_START_TIMEOUT is stopped and run again, in up to
+          # VHS_START_ATTEMPTS attempts in all. Nothing in the tape has run then, so its
+          # preparation still holds.
           VHS_START_TIMEOUT_SECONDS: '90'
           VHS_START_ATTEMPTS: '3'
           LLM_VERIFY_TIMEOUT_SECONDS: '300'
@@ -207,9 +207,12 @@ jobs:
             follow_log llm-cleanup.log "$from"
             timeout --kill-after=10 "$LLM_CLEANUP_TIMEOUT_SECONDS" \
               bash docs/tapes/llm-take.sh cleanup || cleanup_status=$?
-            stop_follow
+            # Written while the log is still followed, so the job log shows it too.
             if (( cleanup_status == 124 || cleanup_status == 137 )); then
               printf 'cleanup: stopped after its %s-second limit\n' "$LLM_CLEANUP_TIMEOUT_SECONDS" >> llm-cleanup.log
+            fi
+            stop_follow
+            if (( cleanup_status == 124 || cleanup_status == 137 )); then
               failures+=("$slug (llm cleanup timed out)")
             elif (( cleanup_status != 0 )); then
               failures+=("$slug (llm cleanup)")
@@ -236,6 +239,14 @@ jobs:
             wait "$follow_pid" 2> /dev/null || true
             printf '\n::%s::\n' "$follow_token"
           }
+          # Appends the workflow's own note (printf arguments) to a log that is no longer
+          # followed, and prints it to the job log as well.
+          note() {
+            local file=$1
+            shift
+            # shellcheck disable=SC2059
+            printf "$@" | tee -a "$file"
+          }
           # True once the take's VHS log shows a tape command: VHS prints the File, Output,
           # Require and Set lines before its browser is up, and each command as it runs it.
           vhs_started() {
@@ -244,10 +255,13 @@ jobs:
           # Runs the take's VHS into $vhs_log and sets status. A VHS that prints no tape
           # command within VHS_START_TIMEOUT is stopped with what it started, and
           # take_start_hung is set: no command of the tape has run, so it can run again.
+          # take_start_stopped is set instead when VHS printed its first command while it
+          # was being stopped: that command may have run, so the take does not run again.
           run_take_vhs() {
             local pid left started=$SECONDS
             status=0
             take_start_hung=0
+            take_start_stopped=0
             follow_log "$vhs_log"
             timeout --kill-after=30 "$TAKE_TIMEOUT_SECONDS" \
               vhs "docs/tapes/$slug.tape" > "$vhs_log" 2>&1 &
@@ -258,7 +272,9 @@ jobs:
                 stop_take_processes
                 kill "$pid" 2> /dev/null || true
                 # A command printed while it was being stopped may have run: not a start hang.
-                if ! vhs_started; then
+                if vhs_started; then
+                  take_start_stopped=1
+                else
                   take_start_hung=1
                 fi
                 printf '\n%s\n' "$left" >> "$vhs_log"
@@ -270,6 +286,10 @@ jobs:
             if (( take_start_hung )); then
               (( status != 0 )) || status=124
               printf '\nStopped: VHS ran no tape command within %s seconds.\n' \
+                "$VHS_START_TIMEOUT_SECONDS" >> "$vhs_log"
+            elif (( take_start_stopped )); then
+              (( status != 0 )) || status=1
+              printf '\nStopped: the start watchdog fired after %s seconds, as VHS printed its first tape command.\n' \
                 "$VHS_START_TIMEOUT_SECONDS" >> "$vhs_log"
             fi
             stop_follow
@@ -365,8 +385,8 @@ jobs:
             stop_follow
             if (( status != 0 )); then
               if (( status == 124 || status == 137 )); then
-                printf '\nStopped: preparation exceeded its %s-second limit.\n' \
-                  "$PREPARE_TIMEOUT_SECONDS" >> "$prepare_log"
+                note "$prepare_log" '\nStopped: preparation exceeded its %s-second limit.\n' \
+                  "$PREPARE_TIMEOUT_SECONDS"
                 failures+=("$slug (prepare timed out)")
               else
                 failures+=("$slug (prepare)")
@@ -391,8 +411,7 @@ jobs:
               retried+=("$slug (VHS start hung in $(( attempt - 1 + take_start_hung )) of $attempt attempts)")
             fi
             if (( status != 0 )); then
-              printf '\n' >> "$vhs_log"
-              log_take_processes >> "$vhs_log"
+              note "$vhs_log" '\n%s\n' "$(log_take_processes)"
               stop_take_processes
               if [[ $slug == wip-sandbox-relay ]]; then
                 powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Stop >> "$vhs_log" 2>&1 || true
@@ -403,9 +422,11 @@ jobs:
               fi
               if (( take_start_hung )); then
                 failures+=("$slug (vhs start hung)")
+              elif (( take_start_stopped )); then
+                failures+=("$slug (vhs stopped at start)")
               elif (( status == 124 || status == 137 )); then
-                printf '\nStopped: the take exceeded its %s-second limit.\n' \
-                  "$TAKE_TIMEOUT_SECONDS" >> "$vhs_log"
+                note "$vhs_log" '\nStopped: the take exceeded its %s-second limit.\n' \
+                  "$TAKE_TIMEOUT_SECONDS"
                 failures+=("$slug (vhs timed out)")
               else
                 failures+=("$slug (vhs)")
@@ -426,13 +447,14 @@ jobs:
               follow_log "$vhs_log" "$(( $(wc -c < "$vhs_log") + 1 ))"
               timeout --kill-after=10 "$LLM_VERIFY_TIMEOUT_SECONDS" \
                 bash docs/tapes/llm-take.sh verify "$slug" >> "$vhs_log" 2>&1 || verify_status=$?
+              # Written while the log is still followed, so the job log shows it too.
+              if (( verify_status == 124 || verify_status == 137 )); then
+                printf '\nStopped: verification exceeded its %s-second limit.\n' \
+                  "$LLM_VERIFY_TIMEOUT_SECONDS" >> "$vhs_log"
+              fi
               stop_follow
               finish_llm_take
               if (( verify_status != 0 )); then
-                if (( verify_status == 124 || verify_status == 137 )); then
-                  printf '\nStopped: verification exceeded its %s-second limit.\n' \
-                    "$LLM_VERIFY_TIMEOUT_SECONDS" >> "$vhs_log"
-                fi
                 failures+=("$slug (llm verification)")
                 # Kept for diagnosis beside the logs, never with the GIFs to commit.
                 if [[ -s docs/tapes/$slug.gif ]]; then
@@ -442,7 +464,7 @@ jobs:
               fi
             fi
             if [[ ! -s docs/tapes/$slug.gif ]]; then
-              printf '\nRecording did not produce a nonempty GIF.\n' >> "$vhs_log"
+              note "$vhs_log" '\nRecording did not produce a nonempty GIF.\n'
               failures+=("$slug (missing GIF)")
               continue
             fi

@@ -95,23 +95,29 @@ if [[ $slug == wip-*-ai ]]; then
   # The workflow stops this script after PREPARE_TIMEOUT_SECONDS from outside, which skips
   # the ERR trap. Each step gets at most what is left of that limit minus a minute, so a slow
   # step stops here and the log names it. Without the variable (a local run), only the
-  # steps' own limits apply.
+  # steps' own limits apply. Exit status 124 means the preparation limit ran out, as when
+  # the workflow stops this script; a step stopped by its own, shorter limit returns 1.
   if [[ -n ${PREPARE_TIMEOUT_SECONDS:-} ]]; then
     llm_deadline=$(( PREPARE_TIMEOUT_SECONDS - 60 ))
   else
     llm_deadline=$(( SECONDS + 86400 ))
   fi
   step() {
-    local limit=$1 left=$(( llm_deadline - SECONDS )) status=0
+    local limit=$1 left=$(( llm_deadline - SECONDS )) status=0 capped=0
     shift
     if (( left <= 0 )); then
       echo "prepare.sh: no time left for: $*" >&2
       return 124
     fi
-    (( limit <= left )) || limit=$left
+    (( limit <= left )) || { limit=$left; capped=1; }
     timeout "$limit" "$@" || status=$?
     if (( status == 124 )); then
-      echo "prepare.sh: stopped after ${limit} seconds: $*" >&2
+      if (( capped )); then
+        echo "prepare.sh: stopped at the preparation limit after ${limit} seconds: $*" >&2
+        return 124
+      fi
+      echo "prepare.sh: stopped after its own ${limit}-second limit: $*" >&2
+      return 1
     fi
     return "$status"
   }
@@ -120,13 +126,17 @@ if [[ $slug == wip-*-ai ]]; then
   # Waits until ollama serve, the image's command, answers inside the sandbox: at most $2
   # seconds, and like step, never past llm_deadline.
   wait_for_ollama() {
-    local deadline=$(( SECONDS + $2 )) left
-    (( deadline <= llm_deadline )) || deadline=$llm_deadline
+    local deadline=$(( SECONDS + $2 )) left capped=0
+    (( deadline <= llm_deadline )) || { deadline=$llm_deadline; capped=1; }
     while true; do
       left=$(( deadline - SECONDS ))
       if (( left <= 0 )); then
-        echo "prepare.sh: ollama serve in $1 did not answer within $2 seconds or the time left" >&2
-        return 124
+        if (( capped )); then
+          echo "prepare.sh: ollama serve in $1 did not answer before the preparation limit" >&2
+          return 124
+        fi
+        echo "prepare.sh: ollama serve in $1 did not answer within $2 seconds" >&2
+        return 1
       fi
       (( left <= 30 )) || left=30
       if timeout "$left" wip sandbox exec --timeout 20 "$1" -- ollama list > /dev/null 2>&1; then

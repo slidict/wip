@@ -41,7 +41,8 @@ Wait+Line@330s /^container\$\s*$/
 Sleep 5s
 
 Hide
-# llm-take.sh verify reads this status after the take: wip's, not tee's.
-Type@0ms "echo ${PIPESTATUS[0]} > /tmp/take.status; exit"
+# The image's timeout already left wip's exit status in /tmp/take.status for llm-take.sh
+# verify (llm.Dockerfile); leave the sandbox.
+Type@0ms "exit"
 Enter
 Sleep 2s

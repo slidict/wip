@@ -4,7 +4,7 @@
 #   bash docs/tapes/llm-take.sh verify SLUG  # the visible wip command exited 0 and did what was asked
 #   bash docs/tapes/llm-take.sh cleanup      # remove both sandboxes, the volume, the networks
 # cleanup appends what it removed and what is left to llm-cleanup.log. Its per-command limits
-# add up to 510 seconds (3 x 120 to destroy, 5 x 30 to check); verify's to 180 (3 x 60).
+# add up to 570 seconds (3 x 120 to destroy, 7 x 30 to check); verify's to 180 (3 x 60).
 set -uo pipefail
 # Git Bash would rewrite the container paths below for the native wip.exe.
 export MSYS_NO_PATHCONV=1
@@ -30,7 +30,7 @@ in_llm() {
 }
 
 # The visible command's exit status and output, which the tape leaves in the container
-# (/tmp/take.status from the hidden teardown, /tmp/take.out from tee), then what the take
+# (/tmp/take.status from the image's timeout, /tmp/take.out from tee), then what the take
 # must have produced. The output goes to the take log whether or not the checks pass.
 verify() {
   local slug=${1:?Usage: llm-take.sh verify SLUG} status output folded saved keys
@@ -44,12 +44,6 @@ verify() {
   status=$(in_llm cat /tmp/take.status | tr -d '\n')
   output=$(in_llm cat /tmp/take.out)
   printf '%s: output of the visible command:\n%s\n' "$slug" "${output:-(none)}"
-  # The init take's teardown writes "early" when wip ended before its save question: the
-  # typed y then ran in the shell, so wip's own status is gone and its output above says why.
-  if [[ $status == early ]]; then
-    printf '%s: wip exited before its save question (its output is above)\n' "$slug" >&2
-    return 1
-  fi
   if [[ $status != 0 ]]; then
     printf '%s: the visible command exited %s (124: timeout), or the take did not finish\n' \
       "$slug" "${status:-nothing}" >&2
@@ -100,7 +94,7 @@ verify() {
 }
 
 cleanup() {
-  local failed=0 sandbox state networks containers name gateway
+  local failed=0 sandbox state name label kind backend present
   {
     printf '== cleanup %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     # Resource names come from the namespace and the declared names, so the fixture
@@ -130,33 +124,23 @@ cleanup() {
     printf 'volume llm-models: %s\n' "${state:-unknown}"
     [[ $state == 'not found' ]] || failed=1
     # The backend names wip derives for the two declared networks, the egress uplink and
-    # the gateway container (NetworkLifecycle.BackendName, EgressGateway).
-    # The gateway is looked up by its full name in JSON: the table cuts names short.
-    gateway="wip-g-$(hash40 "$namespace:gateway:llm-egress")"
-    if networks=$(timeout 30 wslc network list) &&
-      containers=$(timeout 30 wslc list --all --filter "name=$gateway" --format json); then
-      for name in \
-        "network llm-internal:wip-n-$(hash40 "$namespace:network:llm-internal")" \
-        "network llm-egress:wip-n-$(hash40 "$namespace:network:llm-egress")" \
-        "uplink of llm-egress:wip-n-$(hash40 "$namespace:uplink:llm-egress")"; do
-        if grep -q "${name#*:}" <<< "$networks"; then
-          printf '%s: still exists\n' "${name%%:*}"
-          failed=1
-        else
-          printf '%s: removed\n' "${name%%:*}"
-        fi
-      done
-      # Older WSLC keeps a removed container as a deleted tombstone; wip treats it as gone.
-      if grep -E "\"Names\": *\"$gateway\"" <<< "$containers" | grep -qvE '"State": *"deleted"'; then
-        echo 'gateway of llm-egress: still exists'
-        failed=1
-      else
-        echo 'gateway of llm-egress: removed'
-      fi
-    else
-      echo 'could not list the backend networks and containers'
-      failed=1
-    fi
+    # the gateway container (NetworkLifecycle.BackendName, EgressGateway). wslc-present.ps1
+    # reads wslc's JSON as wip does: the table output can cut these names short.
+    for name in \
+      "network llm-internal:network:wip-n-$(hash40 "$namespace:network:llm-internal")" \
+      "network llm-egress:network:wip-n-$(hash40 "$namespace:network:llm-egress")" \
+      "uplink of llm-egress:network:wip-n-$(hash40 "$namespace:uplink:llm-egress")" \
+      "gateway of llm-egress:container:wip-g-$(hash40 "$namespace:gateway:llm-egress")"; do
+      IFS=: read -r label kind backend <<< "$name"
+      present=0
+      timeout 30 powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/wslc-present.ps1 \
+        -Kind "$kind" -Name "$backend" || present=$?
+      case $present in
+        0) printf '%s: still exists\n' "$label"; failed=1 ;;
+        1) printf '%s: removed\n' "$label" ;;
+        *) printf '%s: could not check (exit %s)\n' "$label" "$present"; failed=1 ;;
+      esac
+    done
     if (( failed )); then
       echo 'cleanup: incomplete'
     else

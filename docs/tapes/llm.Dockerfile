@@ -7,6 +7,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl \
 COPY wip /usr/local/bin/wip
 # Files copied from a Windows context carry no executable bit.
 RUN chmod 755 /usr/local/bin/wip
+# The tapes run their visible wip command under timeout. This timeout, first on PATH, runs
+# the real one unchanged and leaves its exit status (wip's, or 124 when the limit stopped
+# it) in /tmp/take.status for llm-take.sh verify, before anything else typed into the shell
+# can replace it.
+RUN printf '%s\n' '#!/bin/sh' '/usr/bin/timeout "$@"' 'status=$?' \
+        'echo "$status" > /tmp/take.status' 'exit "$status"' > /usr/local/bin/timeout \
+    && chmod 755 /usr/local/bin/timeout \
+    && /usr/bin/timeout --version > /dev/null \
+    && [ "$(command -v timeout)" = /usr/local/bin/timeout ]
 # Ollama answers on loopback only, so wip in the same container is its only client. Models
 # live on the llm-models volume. Keep a loaded model in memory through the visible take.
 # XDG_DATA_HOME puts wip's manual cache (wip manual, read by wip help --ai) on the same

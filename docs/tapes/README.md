@@ -59,8 +59,12 @@ A hung step fails its take instead of the whole job: preparation stops after
 20 minutes and VHS after 10 (`prepare timed out`, `vhs timed out` in the job
 summary), and takes not started within 55 minutes of the recording start are listed as
 `skipped: budget`. A VHS whose browser never starts (its log stops after the `Set`
-lines) is stopped after 90 seconds and the take runs again, up to three times; the
-hung attempts' logs are kept as `logs/<slug>.vhs.start-hang-<n>.log`. `logs/tools.log` records the VHS, ttyd and browser versions
+lines) is stopped after 90 seconds and the take runs again, in up to three attempts in
+all. Each hung attempt that is followed by another keeps its log as
+`logs/<slug>.vhs.start-hang-<n>.log`; the last attempt's log stays `logs/<slug>.vhs.log`.
+When every attempt hangs, the summary lists `vhs start hung`. A VHS that prints its first
+command just as it is being stopped is not run again, since that command may have run, and
+is listed as `vhs stopped at start`. `logs/tools.log` records the VHS, ttyd and browser versions
 and whether minimal `cmd` and PowerShell takes finish (`logs/probe-*`).
 An empty `tapes` input records all twenty-five slugs in one job, including the long stop
 and restart takes. Such a run has failed partway (the runner lost its connection, and
@@ -288,9 +292,9 @@ with a precise request that names the keys to use: looser ones made the model wr
 blocks that wip rejects, or an empty `sync:` that turns sync on with its defaults. It waits on
 the cursor line for the save question or the shell prompt, so a wip that exits with an error
 ends the wait at once, and saves the result.
-The hidden teardown writes wip's exit status to `/tmp/take.status` and leaves the sandbox.
-When wip ended before the init take's save question, the typed `y` ran in the shell instead,
-and the teardown writes `early` there.
+The image's `timeout` runs the real one and writes its exit status, wip's or 124 when the
+limit stopped it, to `/tmp/take.status`, so a `y` that reaches the shell after an early exit
+does not replace it. The hidden teardown leaves the sandbox.
 `bash docs/tapes/llm-take.sh verify SLUG` prints `/tmp/take.out` into the take log and fails
 unless the status is 0 and the result matches the request: for help, the output shows
 `manual: cached` and names `wip sandbox stop`; for init, the saved `wip.yml`, also printed,
@@ -300,6 +304,8 @@ screen, which VHS stops reading once the output scrolls. A take that fails verif
 not committed: the workflow keeps its GIF in `logs/` as `SLUG.unverified.gif`.
 `bash docs/tapes/llm-take.sh cleanup` destroys both sandboxes, the volume, both networks and the egress gateway, then checks that each is gone
 and appends the result to `llm-cleanup.log` (`cleanup: complete` or `cleanup: incomplete`).
+For the networks and the gateway it runs `docs/tapes/wslc-present.ps1`, which reads wslc's
+JSON output the way wip does, since the table output can cut long names short.
 The workflow runs verify after a successful take and cleanup after every local AI take,
 even when preparation or VHS failed, each under its own limit (`LLM_VERIFY_TIMEOUT_SECONDS`,
 `LLM_CLEANUP_TIMEOUT_SECONDS`), and adds `llm-cleanup.log` to the artifact's `logs/`.

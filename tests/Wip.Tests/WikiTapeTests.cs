@@ -324,10 +324,10 @@ public class WikiTapeTests
             workflow);
         // What the local AI takes' verify and cleanup write is streamed too.
         Assert.Matches(
-            @"follow_log ""\$vhs_log"" [^\n]*\n\s+timeout [^\n]*\n[^\n]*llm-take\.sh verify ""\$slug"" >> ""\$vhs_log"" 2>&1 \|\| verify_status=\$\?\s+stop_follow",
+            @"follow_log ""\$vhs_log"" [^\n]*\n\s+timeout [^\n]*\n[^\n]*llm-take\.sh verify ""\$slug"" >> ""\$vhs_log"" 2>&1 \|\| verify_status=\$\?\n(?:\s+#[^\n]*\n)?\s+if \(\( verify_status == 124 [^\n]*\n[^\n]*\n[^\n]*>> ""\$vhs_log""\n\s+fi\n\s+stop_follow",
             workflow);
         Assert.Matches(
-            @"follow_log llm-cleanup\.log ""\$from""\s+timeout [^\n]*\n[^\n]*llm-take\.sh cleanup \|\| cleanup_status=\$\?\s+stop_follow",
+            @"follow_log llm-cleanup\.log ""\$from""\s+timeout [^\n]*\n[^\n]*llm-take\.sh cleanup \|\| cleanup_status=\$\?\n(?:\s+#[^\n]*\n)?\s+if \(\( cleanup_status == 124 [^\n]*\n[^\n]*>> llm-cleanup\.log\n\s+fi\n\s+stop_follow",
             workflow);
     }
 
@@ -346,22 +346,51 @@ public class WikiTapeTests
         Assert.All(inside, line => Assert.Contains("timeout --foreground ", line.Value));
         // The visible command's output goes to /tmp/take.out for llm-take.sh verify.
         Assert.All(inside, line => Assert.Contains(" 2>&1 | tee /tmp/take.out", line.Value));
-        // llm-take.sh verify reads wip's exit status, which the hidden teardown leaves behind.
+        // llm-take.sh verify reads wip's exit status from the image's timeout, which writes it
+        // as the command ends: a y typed into the shell after an early exit cannot replace it,
+        // and a timeout shows as 124.
+        var dockerfile = ReadFile(Path.Combine(TapesDirectory, "llm.Dockerfile"));
+        Assert.Contains("'/usr/bin/timeout \"$@\"' 'status=$?'", dockerfile);
+        Assert.Contains("'echo \"$status\" > /tmp/take.status' 'exit \"$status\"' > /usr/local/bin/timeout", dockerfile);
+        Assert.Contains("[ \"$(command -v timeout)\" = /usr/local/bin/timeout ]", dockerfile);
+        Assert.Contains("status=$(in_llm cat /tmp/take.status", ReadFile(Path.Combine(TapesDirectory, "llm-take.sh")));
         var hide = tape.LastIndexOf("\nHide\n", StringComparison.Ordinal);
         Assert.True(hide >= 0, $"docs/tapes/{slug}.tape has no hidden teardown");
-        if (slug == "wip-init-ai")
+        Assert.DoesNotMatch(@"(?m)^Type.*/tmp/take\.status", tape[hide..]);
+    }
+
+    /// <summary>
+    /// Cleanup checks the gateway and the networks by their full backend names through
+    /// wslc-present.ps1, which reads the JSON forms wip's own parsing accepts.
+    /// </summary>
+    [Fact]
+    public void LocalAiCleanupChecksBackendResourcesByTheirJson()
+    {
+        var takeScript = ReadFile(Path.Combine(TapesDirectory, "llm-take.sh"));
+        Assert.DoesNotContain("wslc network list", takeScript);
+        Assert.DoesNotContain("wslc list", takeScript);
+        foreach (var resource in new[]
         {
-            // A wip that ends before the save question leaves the typed y to the shell, whose
-            // status is not wip's: only the two-stage wip | tee pipeline records a status.
-            Assert.Contains(
-                "s=(${PIPESTATUS[@]}); if (( ${#s[@]} == 2 )); then echo ${s[0]}; else echo early; fi > /tmp/take.status; exit",
-                tape[hide..]);
-            Assert.Contains("if [[ $status == early ]]; then", ReadFile(Path.Combine(TapesDirectory, "llm-take.sh")));
-        }
-        else
+            "network llm-internal:network:wip-n-$(hash40 \"$namespace:network:llm-internal\")",
+            "network llm-egress:network:wip-n-$(hash40 \"$namespace:network:llm-egress\")",
+            "uplink of llm-egress:network:wip-n-$(hash40 \"$namespace:uplink:llm-egress\")",
+            "gateway of llm-egress:container:wip-g-$(hash40 \"$namespace:gateway:llm-egress\")",
+        })
         {
-            Assert.Contains("echo ${PIPESTATUS[0]} > /tmp/take.status; exit", tape[hide..]);
+            Assert.Contains(resource, takeScript);
         }
+        Assert.Contains("-File docs/tapes/wslc-present.ps1", takeScript);
+
+        var helper = ReadFile(Path.Combine(TapesDirectory, "wslc-present.ps1"));
+        Assert.Contains("wslc list --all --filter \"name=$Name\" --format json", helper);
+        Assert.Contains("wslc network list --format json", helper);
+        // EgressGateway.Names: Name wins, else Names as a comma list or an array, without "/".
+        Assert.Contains("$single = Get-Property $Record 'Name'", helper);
+        Assert.Contains("$names -split ','", helper);
+        Assert.Contains("TrimStart('/')", helper);
+        // EgressGateway.State: a word, a number (4: deleted), or an object with Status.
+        Assert.Contains("4 { return 'deleted' }", helper);
+        Assert.Contains("Get-Property $state 'Status'", helper);
     }
 
     /// <summary>
