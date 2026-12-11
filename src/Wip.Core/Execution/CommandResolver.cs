@@ -178,14 +178,22 @@ public sealed class CommandResolver
     /// PATH, skipping any entry that is not fully qualified. On Windows an extensionless name
     /// is retried against each PATHEXT suffix, which is what lets a bare "wslc" resolve to wslc.exe.
     /// </summary>
-    private static string? ResolveExecutable(string command)
+    private static string? ResolveExecutable(string command) =>
+        FindExecutable(command, System.Environment.GetEnvironmentVariable("PATH"), static _ => true);
+
+    /// <summary>
+    /// The search <see cref="ResolveExecutable(string)"/> does, over <paramref name="pathVariable"/>,
+    /// taking only a file <paramref name="accept"/> agrees to: a file it refuses does not end the
+    /// search, the next PATH entry is tried, as a shell skips a file it cannot run.
+    /// </summary>
+    internal static string? FindExecutable(string command, string? pathVariable, Func<string, bool> accept)
     {
         if (command.Contains(Path.DirectorySeparatorChar) || command.Contains(Path.AltDirectorySeparatorChar))
         {
-            return ResolveFile(command);
+            return ResolveFile(command, accept);
         }
 
-        var path = System.Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        var path = pathVariable ?? string.Empty;
         foreach (var directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
             // A relative entry such as "." is the working directory, which this search must not reach.
@@ -194,7 +202,7 @@ public sealed class CommandResolver
                 continue;
             }
 
-            var resolved = ResolveFile(Path.Combine(directory, command));
+            var resolved = ResolveFile(Path.Combine(directory, command), accept);
             if (resolved is not null)
             {
                 return resolved;
@@ -204,12 +212,12 @@ public sealed class CommandResolver
         return null;
     }
 
-    private static string? ResolveFile(string candidate)
+    private static string? ResolveFile(string candidate, Func<string, bool> accept)
     {
         // Freeze relative paths before checking them so the returned value cannot be
         // reinterpreted against a different working directory by the eventual caller.
         var fullPath = TryGetFullPath(candidate);
-        if (fullPath is not null && File.Exists(fullPath))
+        if (fullPath is not null && File.Exists(fullPath) && accept(fullPath))
         {
             return fullPath;
         }
@@ -223,7 +231,7 @@ public sealed class CommandResolver
         foreach (var extension in extensions.Split(';', StringSplitOptions.RemoveEmptyEntries))
         {
             var extendedPath = TryGetFullPath(candidate + extension);
-            if (extendedPath is not null && File.Exists(extendedPath))
+            if (extendedPath is not null && File.Exists(extendedPath) && accept(extendedPath))
             {
                 return extendedPath;
             }

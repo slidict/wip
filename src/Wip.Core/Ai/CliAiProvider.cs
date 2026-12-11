@@ -155,8 +155,12 @@ public abstract partial class CliAiProvider : IWipAiProvider
             return executablePath;
         }
 
+        // The default search skips a file that cannot run, as a shell does, so a stale copy
+        // early on PATH does not hide a working one later.
         var resolver = new CommandResolver(
-            [SearchName], $"{DisplayName} CLI ({SearchName})", InstallHint, resolveExecutable);
+            [SearchName], $"{DisplayName} CLI ({SearchName})", InstallHint,
+            resolveExecutable ?? (name => CommandResolver.FindExecutable(
+                name, Environment.GetEnvironmentVariable("PATH"), IsRunnable)));
         var found = resolver.Resolve();
         string path;
         try
@@ -164,29 +168,51 @@ public abstract partial class CliAiProvider : IWipAiProvider
             // The file at the end of the links, not the link: an updater that points the link
             // at another version later does not change which file the gate checked and runs.
             path = File.ResolveLinkTarget(found, returnFinalTarget: true)?.FullName ?? found;
-        }
-        catch (IOException exception)
-        {
-            throw new WipException(
-                $"{DisplayName} CLI was found at '{found}' but its link does not lead to a file. Reinstall it.",
-                exception);
-        }
+            if (!File.Exists(path))
+            {
+                throw new WipException(
+                    $"{DisplayName} CLI was found at '{found}' but its link does not lead to a file. Reinstall it.");
+            }
 
-        if (!File.Exists(path))
-        {
-            throw new WipException(
-                $"{DisplayName} CLI was found at '{found}' but its link does not lead to a file. Reinstall it.");
+            if (!OperatingSystem.IsWindows() && !HasExecuteBit(path))
+            {
+                throw new WipException(
+                    $"{DisplayName} CLI was found at '{path}' but is not executable. Reinstall it, or fix its permissions.");
+            }
         }
-
-        if (!OperatingSystem.IsWindows() &&
-            (File.GetUnixFileMode(path) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) == 0)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new WipException(
-                $"{DisplayName} CLI was found at '{path}' but is not executable. Reinstall it, or fix its permissions.");
+                $"{DisplayName} CLI was found at '{found}' but wip could not follow it to a file it can run. " +
+                "Reinstall it.", exception);
         }
 
         return executablePath = path;
     }
+
+    /// <summary>Whether the PATH search takes <paramref name="path"/>: on Unix the file its links
+    /// lead to must exist and carry an execute bit. Every file counts on Windows.</summary>
+    internal static bool IsRunnable(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return true;
+        }
+
+        try
+        {
+            var target = File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path;
+            return File.Exists(target) && HasExecuteBit(target);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    private static bool HasExecuteBit(string path) =>
+        (File.GetUnixFileMode(path) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
 
     private string InstallHint =>
         $"Install the {DisplayName} CLI so that `{SearchName}` is on PATH, sign in with " +

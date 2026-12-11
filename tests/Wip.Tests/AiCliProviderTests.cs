@@ -1,5 +1,6 @@
 using System.Text;
 using Wip.Ai;
+using Wip.Execution;
 
 namespace Wip.Tests;
 
@@ -484,6 +485,46 @@ public class AiCliProviderTests
         var exception = Assert.Throws<WipException>(() => fake.Claude().Prepare(TestContext.Current.CancellationToken));
 
         Assert.Contains("not executable", exception.Message);
+    }
+
+    /// <summary>A file the search refuses does not end it: the next PATH entry is tried.</summary>
+    [Fact]
+    public void ThePathSearchGoesOnPastAFileItRefuses()
+    {
+        using var root = new TemporaryDirectory();
+        var first = Directory.CreateDirectory(Path.Combine(root.Path, "first")).FullName;
+        var second = Directory.CreateDirectory(Path.Combine(root.Path, "second")).FullName;
+        File.WriteAllText(Path.Combine(first, "tool.bin"), "stale");
+        File.WriteAllText(Path.Combine(second, "tool.bin"), "working");
+        var path = first + Path.PathSeparator + second;
+
+        Assert.Equal(Path.Combine(first, "tool.bin"), CommandResolver.FindExecutable("tool.bin", path, _ => true));
+        Assert.Equal(
+            Path.Combine(second, "tool.bin"),
+            CommandResolver.FindExecutable("tool.bin", path, candidate => !candidate.StartsWith(first, StringComparison.Ordinal)));
+        Assert.Null(CommandResolver.FindExecutable("tool.bin", path, _ => false));
+    }
+
+    /// <summary>On Unix a non-executable copy early on PATH is skipped, as a shell skips it.</summary>
+    [Fact]
+    public void ANonExecutableFileEarlyOnPathDoesNotHideALaterOne()
+    {
+        SkipOnWindows();
+        using var root = new TemporaryDirectory();
+        var first = Directory.CreateDirectory(Path.Combine(root.Path, "first")).FullName;
+        var second = Directory.CreateDirectory(Path.Combine(root.Path, "second")).FullName;
+        File.WriteAllText(Path.Combine(first, "claude"), "stale");
+        File.WriteAllText(Path.Combine(second, "claude"), "#!/bin/sh\n");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(Path.Combine(first, "claude"), UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.SetUnixFileMode(Path.Combine(second, "claude"),
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        Assert.Equal(
+            Path.Combine(second, "claude"),
+            CommandResolver.FindExecutable("claude", first + Path.PathSeparator + second, CliAiProvider.IsRunnable));
     }
 
     [Fact]
