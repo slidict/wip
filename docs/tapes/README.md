@@ -1,6 +1,7 @@
 # Wiki terminal recordings
 
-These twenty-three VHS tapes record real commands in PowerShell with a shared fixture.
+These twenty-five VHS tapes record real commands in PowerShell with a shared fixture
+(the two local AI takes use their own, `llm.yml`).
 The GIFs are recorded on a Windows host and committed next to their tapes.
 
 ## Tools
@@ -20,7 +21,11 @@ with wip 2.15.0 built from the recorded commit (VHS 0.12.1, ttyd 1.7.3,
 FFmpeg 9.0.2). The `wip-sandbox-relay` take was recorded by the **Record tapes**
 workflow with wip 2.16.0 built from the recorded commit (VHS 0.12.1, ttyd 1.7.3,
 FFmpeg 9.0.2). It needs wip 2.11.0 or newer: older versions reject the
-`report_relay:` key and have no `wip sandbox relay`. Install the recording tools from the
+`report_relay:` key and have no `wip sandbox relay`. The `wip-help-ai` and `wip-init-ai`
+takes were recorded by the **Record tapes** workflow with wip 2.16.0 built from the recorded
+commit (VHS 0.12.1, ttyd 1.7.3, FFmpeg 9.0.2). They run a Linux build of that wip inside a
+sandbox, next to Ollama 0.40.21 (`llm.Dockerfile` pins the official image by digest) and
+the `qwen2.5:3b` model. Install the recording tools from the
 [VHS instructions](https://github.com/charmbracelet/vhs#installation),
 [ttyd releases](https://github.com/tsl0922/ttyd/releases), and
 [FFmpeg downloads](https://ffmpeg.org/download.html).
@@ -53,9 +58,15 @@ fewer than three distinct images (counted by frame hash, so a blinking cursor al
 A hung step fails its take instead of the whole job: preparation stops after
 20 minutes and VHS after 10 (`prepare timed out`, `vhs timed out` in the job
 summary), and takes not started within 55 minutes of the recording start are listed as
-`skipped: budget`. `logs/tools.log` records the VHS, ttyd and browser versions
+`skipped: budget`. A VHS whose browser never starts (its log stops after the `Set`
+lines) is stopped after 90 seconds and the take runs again, in up to three attempts in
+all. Each hung attempt that is followed by another keeps its log as
+`logs/<slug>.vhs.start-hang-<n>.log`; the last attempt's log stays `logs/<slug>.vhs.log`.
+When every attempt hangs, the summary lists `vhs start hung`. A VHS that prints its first
+command just as it is being stopped is not run again, since that command may have run, and
+is listed as `vhs stopped at start`. `logs/tools.log` records the VHS, ttyd and browser versions
 and whether minimal `cmd` and PowerShell takes finish (`logs/probe-*`).
-An empty `tapes` input records all twenty-three slugs in one job, including the long stop
+An empty `tapes` input records all twenty-five slugs in one job, including the long stop
 and restart takes. Such a run has failed partway (the runner lost its connection, and
 later takes started PowerShell with broken arguments, giving blank GIFs) and can also
 reach the 55-minute budget. Enter a few slugs per run instead of leaving the input empty.
@@ -91,6 +102,10 @@ From the repository root, copy the assets:
 mkdir -p C:/wip-demo/docs C:/wip-demo/scripts
 cp -R docs/tapes C:/wip-demo/docs/
 cp scripts/herdr-report C:/wip-demo/scripts/
+# Only for wip-help-ai and wip-init-ai: a Linux wip from the same commit. Native AOT does
+# not cross-compile from Windows, so this build is self-contained instead.
+dotnet publish src/Wip.Cli/Wip.Cli.csproj --configuration Release --runtime linux-x64 \
+  --self-contained -p:PublishAot=false -p:PublishSingleFile=true --output C:/wip-demo/linux-x64
 cd C:/wip-demo
 touch .wip-tapes-recording
 ```
@@ -168,19 +183,29 @@ vhs docs/tapes/wip-dispatch.tape
 bash docs/tapes/prepare.sh wip-sandbox-relay
 vhs docs/tapes/wip-sandbox-relay.tape
 powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Verify
+bash docs/tapes/prepare.sh wip-help-ai
+vhs docs/tapes/wip-help-ai.tape
+bash docs/tapes/llm-take.sh verify wip-help-ai; bash docs/tapes/llm-take.sh cleanup
+bash docs/tapes/prepare.sh wip-init-ai
+vhs docs/tapes/wip-init-ai.tape
+bash docs/tapes/llm-take.sh verify wip-init-ai; bash docs/tapes/llm-take.sh cleanup
 ```
 
-Or generate all twenty-three sequentially on the recording host, stopping on failure. This
+Or generate all twenty-five sequentially on the recording host, stopping on failure. This
 local loop has no time budget, and the workflow's per-run advice above does not apply to it:
 
 ```bash
-for slug in getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch wip-sandbox-relay; do
+for slug in getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch wip-sandbox-relay wip-help-ai wip-init-ai; do
   bash docs/tapes/prepare.sh "$slug" || break
   vhs "docs/tapes/$slug.tape" || break
   if [[ $slug == wip-sandbox-relay ]]; then
     powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Verify || break
   fi
+  if [[ $slug == wip-*-ai ]]; then
+    bash docs/tapes/llm-take.sh verify "$slug" || break
+  fi
 done
+if [[ -f .llm-take ]]; then bash docs/tapes/llm-take.sh cleanup; fi
 ```
 
 The getting-started take begins without `wip.yml`. After showing `wip init`,
@@ -222,6 +247,82 @@ answers like Herdr and appends one line per report to `reports.log`; the relay l
 for approval, and the take types `y`. The hidden teardown stops the stub and the relay;
 preparation also stops them if an earlier take did not reach its teardown. The upstream
 is a stub, so the take shows wip's side of the reporting path, not Herdr's display.
+The local AI takes, `wip-help-ai` and `wip-init-ai`, install `llm.yml` as `wip.yml` and
+skip the stack warmup. Nothing is installed on the host: Ollama runs in a sandbox. Preparation
+builds `wip-tapes-llm:latest` from `llm.Dockerfile` and the Linux wip in `linux-x64/` with
+`wip build`, then:
+
+1. creates `llm-pull` on `llm-egress`, a network whose egress gateway reaches the internet
+   but rejects the LAN, the host and other private destinations, checks that the sandboxes
+   see at least three CPUs, and pulls `qwen2.5:3b` into the persistent `llm-models` volume
+   (`ollama pull`, at most 15 minutes and never past the preparation limit);
+2. creates `qwen2.5:3b-demo` from it with `ollama create`: the same weights with
+   temperature 0, so the model does not sample, an 8192-token context (help --ai
+   sends about 3500 tokens), and `num_thread 3`, matching `cpus`. Ollama otherwise starts a
+   thread per CPU it sees, and with more threads than the quota allows, generation stalls.
+   Temperature 0 does not make every run identical: the manual in the help prompt is
+   downloaded live, so the log records its hash, and the takes' checks do not depend on the
+   exact wording;
+3. runs `wip manual` with `XDG_DATA_HOME` on the volume (`/models/data`, set in the image),
+   so `llm` reads the manual offline;
+4. destroys `llm-pull`, so nothing that can reach the internet runs during the take;
+5. creates `llm` on the internal network `llm-internal` with `cpus: '3'` and `memory: 4g`,
+   waits up to two minutes for `ollama serve` (the image's command) to answer, and checks
+   that `ollama list` shows the model and the manual is on the volume;
+6. logs three checks and stops if one fails: Ollama answers on loopback, `curl` from `llm`
+   to `https://registry.ollama.ai/v2/` and to `http://1.1.1.1/` fails with a network error,
+   and `wslc inspect` shows `NanoCpus` 3000000000 and `Memory` 4294967296;
+7. loads the model with one short prompt, so the visible request does not include loading it,
+   and logs Ollama's load and prompt times.
+
+`cpus` is 3 because a hosted Windows runner has 4 vCPUs: a run that gave all four to `llm`
+lost its runner.
+
+Ollama listens on `127.0.0.1:11434` only, and wip inside the same container reaches it at
+`http://localhost:11434/v1`, so the API never leaves the container. Each take opens
+`bash --norc` in `llm` with `wip sandbox exec --interactive`, exports `WIP_AI_BASE_URL` and
+`WIP_AI_MODEL`, and runs the wip command under `timeout --foreground 300` (`--foreground`
+lets `wip init --ai` read the typed request), piped through `tee /tmp/take.out` so the whole
+output, errors included, stays in the container. VHS `Wait` lines bound each pause, so a
+request that never finishes fails the take instead of hanging it. `wip help --ai` prints
+`manual: cached` and answers from the manual pages it selects. The help take asks "How do I
+stop a sandbox?"; the manual's answer is `wip sandbox stop`, which keeps the container and
+its mounts. The init take describes `/work/demo-app`, a small Node.js project in the image,
+with a precise request that names the keys to use: looser ones made the model write `sync:`
+blocks that wip rejects, or an empty `sync:` that turns sync on with its defaults. It waits on
+the cursor line for the save question or the shell prompt, so a wip that exits with an error
+ends the wait at once, and saves the result.
+The image's `timeout` runs the real one and writes its exit status, wip's or 124 when the
+limit stopped it, to `/tmp/take.status`, so a `y` that reaches the shell after an early exit
+does not replace it. The hidden teardown leaves the sandbox.
+`bash docs/tapes/llm-take.sh verify SLUG` prints `/tmp/take.out` into the take log and fails
+unless the status is 0 and the result matches the request: for help, the output shows
+`manual: cached` and names `wip sandbox stop`; for init, the saved `wip.yml`, also printed,
+has only the `version`, `mode`, `container` and `dependencies` keys, however they are
+quoted, and `wip config` shows it as mode `container` with container `app` and exactly one
+dependency, `app`, with exactly the requested image, workdir, volume, command and port and
+no other setting. Comparing `wip config`'s output, not the saved text, accepts any YAML
+quoting or key order. `bash docs/tapes/llm-take.sh check-init SAVED EFFECTIVE` runs that
+comparison alone on a saved file and its `wip config` output. The check reads the captured output, not the
+screen, which VHS stops reading once the output scrolls. A take that fails verification is
+not committed: the workflow keeps its GIF in `logs/` as `SLUG.unverified.gif`.
+`bash docs/tapes/llm-take.sh cleanup` destroys both sandboxes, the volume, both networks and the egress gateway, then checks that each is gone
+and appends the result to `llm-cleanup.log` (`cleanup: complete` or `cleanup: incomplete`).
+For the networks and the gateway it runs `docs/tapes/wslc-present.ps1`, which reads wslc's
+JSON output the way wip does, since the table output can cut long names short.
+Each check has 30 seconds. A check that runs out of time is tried again, up to three
+attempts, while cleanup stays 20 seconds inside `LLM_CLEANUP_TIMEOUT_SECONDS`; only when
+every attempt runs out does the log say `could not check (exit 124)`.
+The workflow runs verify after a successful take and cleanup after every local AI take,
+even when preparation or VHS failed, each under its own limit (`LLM_VERIFY_TIMEOUT_SECONDS`,
+`LLM_CLEANUP_TIMEOUT_SECONDS`), and adds `llm-cleanup.log` to the artifact's `logs/`.
+Preparation also runs cleanup first while `.llm-take` shows an earlier take was not cleaned
+up, and prints what that cleanup logged.
+The workflow copies each take's preparation and VHS logs, and for a local AI take what
+verify adds and `llm-cleanup.log`, into the job log as they are written, with workflow
+commands turned off, so the live job log keeps the progress even if the runner is lost
+before the artifact upload.
+
 The sync take uses PowerShell `Start-Job` with absolute file paths because jobs
 use a separate working directory. A hidden readiness marker confirms startup
 before a second marker starts the three-second edit countdown; a 12-second
@@ -282,7 +383,8 @@ manual ends with `downloaded N manual page(s) to %LOCALAPPDATA%\wip\manual`, sto
 with `wip ps` showing both containers `exited`, restart ends with both `running`, down
 ends with both `not found`, exec prints `message.txt` and then `original`, run shows
 `not found` for both containers and then `original`, dispatch prints
-`hello from the container` twice, and sandbox relay ends with four `reports.log` lines
+`hello from the container` twice, help-ai shows `manual: cached` and an answer naming `wip sandbox stop`, init-ai
+shows a generated `wip.yml` without `sync:` or `interaction:` and `wrote /work/demo-app/wip.yml`, and sandbox relay ends with four `reports.log` lines
 for `demo-pane  wip:reporter  demo` in the order `working`, `blocked`, `working`, `idle`.
 Retake it if a line is missing: the relay restarts its FIFO reader after every report.
 
@@ -313,6 +415,8 @@ Retake it if a line is missing: the relay restarts its FIFO reader after every r
 | wip-run | wip run | ps with nothing running, then cat /app/message.txt in a fresh container |
 | wip-dispatch | wip dispatch | dispatch hello, then the same interaction as wip hello |
 | wip-sandbox-relay | wip sandbox relay | a scripted agent reports working, blocked, working and idle through the relay to a stub upstream |
+| wip-help-ai | wip help | inside the offline llm sandbox, help --ai answers one question from the local model |
+| wip-init-ai | wip init | inside the offline llm sandbox, init --ai generates and saves a wip.yml for a small Node.js project |
 
 When a command or output changes, edit the corresponding tape in this table.
 Check flags in `src/Wip.Cli/Program.cs` and behavior in
@@ -399,3 +503,21 @@ a pull during recording can introduce backend output, including garbled text on
 a host with a different display language. Confirm that getting-started reaches
 down, sync shows a second sync line and `updated on host`, and sandbox reaches
 destroy before delivering the revised recordings.
+
+## Notes from the local AI takes
+
+Measurements and observations behind the choices above, kept apart from the procedure:
+
+- With `num_thread` above the CPU quota, generation stalled: 38 tokens in four minutes,
+  against a complete answer in under a minute with `num_thread 3`.
+- On a 3-core local test, the help request took about 53 seconds (48 to read the prompt,
+  5 to answer) and the init request about 10, against the 330-second `Wait`.
+- Asked how to keep volumes, the model also wrote wrong things about `destroy` and an
+  option wip does not have, so the help take asks how to stop a sandbox.
+- "No sync, no interaction" in the init request made the model save `sync: {}` and
+  `interaction: {}`; naming the keys to use did not, in five runs out of five.
+- Ollama 0.40.21's `/v1/chat/completions` applies the Modelfile's temperature 0 when the
+  request leaves it out: the same open question gave the same answer three times, and three
+  different answers with `temperature: 1.0` in the request. The same help request still gave
+  two wordings on two runs (the second reused the cached prompt), both naming
+  `wip sandbox stop`.

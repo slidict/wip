@@ -1,0 +1,53 @@
+# Fixture of the local AI takes (wip-help-ai, wip-init-ai). prepare.sh installs it as
+# wip.yml for them and builds llm-context/ (llm.Dockerfile) with wip build.
+# llm-pull fetches the model through an egress gateway and is removed before llm starts.
+# llm runs Ollama and wip on an internal network only, with CPU and memory limits.
+# prepare.sh matches the model's num_thread to cpus: more threads than the quota allows
+# stall generation. cpus stays below the 4 vCPUs of a hosted Windows runner, so the
+# runner keeps one for itself and VHS: with all four, a recording run lost its runner.
+version: 1
+resource_namespace: wip-tapes
+
+# wip build starts from the primary container's settings, so it needs container: and its
+# dependencies entry. Nothing in these takes runs wip up, so that container never starts;
+# the sandboxes below are what run.
+mode: container
+container: wip-tapes-llm
+dependencies:
+  wip-tapes-llm:
+    image: wip-tapes-llm:latest
+
+commands:
+  build:
+    context: llm-context
+    tag: wip-tapes-llm:latest
+
+volumes:
+  - name: llm-models
+    persistent: true
+    mount: /models
+
+networks:
+  - name: llm-egress
+    internal: false
+    egress:
+      subnet: 10.231.0.0/24
+      uplink_subnet: 10.231.1.0/24
+      dns: [1.1.1.1, 1.0.0.1]
+      public_address:
+        discovery: [https://api.ipify.org]
+  - name: llm-internal
+    internal: true
+
+sandboxes:
+  - name: llm-pull
+    image: wip-tapes-llm:latest
+    network: llm-egress
+    volumes: [llm-models]
+  - name: llm
+    image: wip-tapes-llm:latest
+    network: llm-internal
+    volumes: [llm-models]
+    resources:
+      cpus: '3'
+      memory: 4g
