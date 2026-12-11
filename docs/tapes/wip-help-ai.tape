@@ -33,17 +33,15 @@ Sleep 500ms
 # timeout bounds the request; the Wait bounds the take if the prompt never returns.
 # The question names no volumes: asked how to keep them, the model also wrote wrong things
 # about destroy and an option wip does not have.
-Type `timeout --foreground 300 wip help --ai "How do I stop a sandbox?"`
+# tee keeps the whole answer in the container: llm-take.sh verify checks it there, since the
+# screen VHS can read stops at its first screenful once the answer scrolls.
+Type `timeout --foreground 300 wip help --ai "How do I stop a sandbox?" 2>&1 | tee /tmp/take.out`
 Enter
 Wait+Line@330s /^container\$\s*$/
-# The manual's answer: wip sandbox stop keeps the container and its mounts. A take whose
-# answer does not name it fails here, and the VHS log shows the screen. A row break may
-# fall anywhere in a wrapped answer line, so the pattern allows one between any letters.
-Wait+Screen@5s /w\n?i\n?p\s+s\n?a\n?n\n?d\n?b\n?o\n?x\s+s\n?t\n?o\n?p/
 Sleep 5s
 
 Hide
-# llm-take.sh verify reads this status after the take.
-Type@0ms "echo $? > /tmp/take.status; exit"
+# llm-take.sh verify reads this status after the take: wip's, not tee's.
+Type@0ms "echo ${PIPESTATUS[0]} > /tmp/take.status; exit"
 Enter
 Sleep 2s

@@ -138,9 +138,14 @@ jobs:
           SELECTED_TAPES: ${{ steps.selection.outputs.tapes }}
           # Limits that keep a hung step from using up the 120-minute job, so the failure
           # summary and the artifact upload still run. A take starting before the budget
-          # ends can take up to PREPARE + TAKE + 60 seconds more.
+          # ends can take up to PREPARE + TAKE + 60 seconds more, and a local AI take also
+          # LLM_VERIFY + LLM_CLEANUP + 20: 1200 + 600 + 300 + 600 + 80 seconds, about 46
+          # minutes, which with the 55-minute budget and 8 minutes of diagnostics stays
+          # inside the job's 120.
           PREPARE_TIMEOUT_SECONDS: '1200'
           TAKE_TIMEOUT_SECONDS: '600'
+          LLM_VERIFY_TIMEOUT_SECONDS: '300'
+          LLM_CLEANUP_TIMEOUT_SECONDS: '600'
           RECORD_BUDGET_SECONDS: '3300'
         run: |
           for tool in wip wslc vhs ttyd ffmpeg timeout; do
@@ -181,8 +186,16 @@ jobs:
           # The local AI takes leave sandboxes, a volume and networks: remove them whatever
           # happened, and keep what the cleanup removed beside the take's logs. Run from
           # C:/wip-demo.
+          # A cleanup stopped by its limit leaves .llm-take, so the next take's preparation
+          # runs it again.
           finish_llm_take() {
-            if ! bash docs/tapes/llm-take.sh cleanup; then
+            local cleanup_status=0
+            timeout --kill-after=10 "$LLM_CLEANUP_TIMEOUT_SECONDS" \
+              bash docs/tapes/llm-take.sh cleanup || cleanup_status=$?
+            if (( cleanup_status == 124 || cleanup_status == 137 )); then
+              printf 'cleanup: stopped after its %s-second limit\n' "$LLM_CLEANUP_TIMEOUT_SECONDS" >> llm-cleanup.log
+              failures+=("$slug (llm cleanup timed out)")
+            elif (( cleanup_status != 0 )); then
               failures+=("$slug (llm cleanup)")
             fi
             if [[ -f llm-cleanup.log ]]; then
@@ -190,17 +203,22 @@ jobs:
             fi
           }
           # Copies a take's log into the job log as it is written: the artifact upload never
-          # runs when the runner is lost, but the live job log keeps what came before.
+          # runs when the runner is lost, but the live job log keeps what came before. The
+          # logs hold model output, so workflow commands are off while they stream, under a
+          # token the log cannot know.
           follow_log() {
-            printf '== %s: %s\n' "$slug" "${1##*/}"
-            tail -n +1 -F "$1" 2> /dev/null &
+            follow_token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+            printf '== %s: %s\n::stop-commands::%s\n' "$slug" "${1##*/}" "$follow_token"
+            tail -s 0.2 -n +1 -F "$1" 2> /dev/null &
             follow_pid=$!
           }
           stop_follow() {
-            # tail polls every second; let it copy the last lines first.
+            # tail polls every 0.2 seconds where inotify is missing; let it copy the last
+            # lines first.
             sleep 1
             kill "$follow_pid" 2> /dev/null || true
             wait "$follow_pid" 2> /dev/null || true
+            printf '\n::%s::\n' "$follow_token"
           }
           artifact="$(cygpath -u "$RUNNER_TEMP")/tapes"
           mkdir -p "$artifact/gifs" "$artifact/logs" C:/wip-demo/docs
@@ -340,10 +358,22 @@ jobs:
               collect_relay_take
             fi
             if [[ $slug == wip-*-ai ]]; then
-              if ! bash docs/tapes/llm-take.sh verify "$slug" >> "$vhs_log" 2>&1; then
-                failures+=("$slug (llm verification)")
-              fi
+              verify_status=0
+              timeout --kill-after=10 "$LLM_VERIFY_TIMEOUT_SECONDS" \
+                bash docs/tapes/llm-take.sh verify "$slug" >> "$vhs_log" 2>&1 || verify_status=$?
               finish_llm_take
+              if (( verify_status != 0 )); then
+                if (( verify_status == 124 || verify_status == 137 )); then
+                  printf '\nStopped: verification exceeded its %s-second limit.\n' \
+                    "$LLM_VERIFY_TIMEOUT_SECONDS" >> "$vhs_log"
+                fi
+                failures+=("$slug (llm verification)")
+                # Kept for diagnosis beside the logs, never with the GIFs to commit.
+                if [[ -s docs/tapes/$slug.gif ]]; then
+                  cp "docs/tapes/$slug.gif" "$artifact/logs/$slug.unverified.gif"
+                fi
+                continue
+              fi
             fi
             if [[ ! -s docs/tapes/$slug.gif ]]; then
               printf '\nRecording did not produce a nonempty GIF.\n' >> "$vhs_log"

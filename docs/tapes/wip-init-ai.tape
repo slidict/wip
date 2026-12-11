@@ -32,19 +32,25 @@ Enter
 Sleep 500ms
 
 # timeout bounds the whole command; each Wait bounds the take if its prompt never appears.
-Type "timeout --foreground 300 wip init --ai"
+# tee keeps wip's output, an error included, in the container for llm-take.sh verify.
+Type "timeout --foreground 300 wip init --ai 2>&1 | tee /tmp/take.out"
 Enter
 Wait+Screen@30s /Describe the development environment/
 Sleep 500ms
 
 # Precise enough that the model returns a wip.yml that passes wip's validation; looser
-# requests got sync: blocks it rejects, and wip init --ai exits before asking to save.
-Type@30ms "One dependency named app: image node:20, workdir /app, volumes .:/app, command npm start, ports 3000:3000. No sync, no interaction."
+# requests got sync: blocks it rejects. Naming the keys to use keeps out sync: {} and
+# interaction: {}, which "No sync, no interaction" produced (an empty sync: turns sync on).
+# llm-take.sh verify fails unless the saved file has only these keys and these values.
+Type@30ms "One dependency named app: image node:20, workdir /app, volumes .:/app, command npm start, ports 3000:3000. Use only the keys version, mode, container and dependencies."
 Enter
 Enter
 # Line, not Screen: the generated wip.yml fills the terminal, and once it scrolls, Wait+Screen
-# no longer sees the newest rows. The prompt stays on the cursor line.
-Wait+Line@330s /Save this wip\.yml\? \[y\/N\]/
+# no longer sees the newest rows. The prompt stays on the cursor line. The shell prompt ends
+# the wait too, so a wip that exits with an error does not hold the take for the full wait;
+# the "y" below then goes to the shell, the status is not 0, and verify fails with wip's
+# output from /tmp/take.out.
+Wait+Line@330s /Save this wip\.yml\? \[y\/N\]|^container\$\s*$/
 Sleep 3s
 
 Type "y"
@@ -53,7 +59,7 @@ Wait+Line@30s /^container\$\s*$/
 Sleep 4s
 
 Hide
-# llm-take.sh verify reads this status after the take.
-Type@0ms "echo $? > /tmp/take.status; exit"
+# llm-take.sh verify reads this status after the take: wip's, not tee's.
+Type@0ms "echo ${PIPESTATUS[0]} > /tmp/take.status; exit"
 Enter
 Sleep 2s

@@ -235,7 +235,9 @@ public class WikiTapeTests
     /// <summary>
     /// llm has no route out, so wip help --ai there answers from the manual only if llm-pull
     /// downloaded it to the volume first. The take then fails unless the answer names the
-    /// command the manual gives, so a wrong answer is never committed as a demo.
+    /// command the manual gives, so a wrong answer is never committed as a demo. The check
+    /// reads the whole captured answer, with whitespace folded, not the screen, which VHS
+    /// stops reading once the answer scrolls.
     /// </summary>
     [Fact]
     public void HelpAiTakeAnswersFromTheManualAndChecksTheAnswer()
@@ -249,16 +251,55 @@ public class WikiTapeTests
         Assert.StartsWith(mount + "/", dataHome.Groups[1].Value);
         Assert.Contains("llm-pull -- sh -c 'mkdir -p \"$XDG_DATA_HOME\" && wip manual'", ReadFile(Path.Combine(TapesDirectory, "prepare.sh")));
 
-        var check = Regex.Match(ReadTape("wip-help-ai"), @"^Wait\+Screen@\S+ /(.+)/$", RegexOptions.Multiline);
-        Assert.True(check.Success, "docs/tapes/wip-help-ai.tape does not check the answer");
-        var answer = new Regex(check.Groups[1].Value);
-        Assert.Matches(answer, "use the `wip sandbox stop` command");
-        Assert.Matches(answer, "use the `wip sand\nbox stop` command");
-        Assert.DoesNotMatch(answer, "wip stop sandbox");
-        // The typed question must not satisfy the check on its own.
+        var takeScript = ReadFile(Path.Combine(TapesDirectory, "llm-take.sh"));
+        var check = Regex.Match(takeScript, @"^help_answer_pattern='([^']+)'$", RegexOptions.Multiline);
+        Assert.True(check.Success, "docs/tapes/llm-take.sh does not check the help answer");
+        Assert.Contains("tr -s '[:space:]' ' ' <<< \"$output\" | grep -q -- \"$help_answer_pattern\"", takeScript);
+        // Fixed-string grep on the folded answer, as llm-take.sh runs it.
+        static string Fold(string text) => Regex.Replace(text, @"\s+", " ");
+        var pattern = check.Groups[1].Value;
+        Assert.Contains(pattern, Fold("use the `wip sandbox stop` command"));
+        Assert.Contains(pattern, Fold("use the `wip sandbox\nstop` command"));
+        Assert.DoesNotContain(pattern, Fold("wip stop sandbox"));
+        Assert.DoesNotContain(pattern, Fold("wip sandbox destroy"));
+        // The captured output holds wip's output only, and the question alone must not pass.
         var question = Regex.Match(ReadTape("wip-help-ai"), @"^Type `(.*\bwip help --ai\b.*)`$", RegexOptions.Multiline);
         Assert.True(question.Success, "docs/tapes/wip-help-ai.tape types no wip help --ai command");
-        Assert.DoesNotMatch(answer, question.Groups[1].Value);
+        Assert.EndsWith(" 2>&1 | tee /tmp/take.out", question.Groups[1].Value);
+        Assert.Contains("\"How do I stop a sandbox?\"", question.Groups[1].Value);
+        Assert.DoesNotContain(pattern, Fold(question.Groups[1].Value));
+        Assert.DoesNotContain("Wait+Screen", ReadTape("wip-help-ai"));
+    }
+
+    /// <summary>
+    /// An empty <c>sync:</c> is not a no-op: it turns sync on with its defaults. The init take
+    /// therefore asks for the keys it wants by name, and llm-take.sh verify fails unless the
+    /// saved wip.yml has exactly those, so a demo never saves more than the request asked for.
+    /// </summary>
+    [Fact]
+    public void InitAiTakeSavesOnlyWhatItsRequestAsksFor()
+    {
+        const string requested = """
+            version: 1
+            mode: container
+            container: app
+            dependencies:
+              app:
+                image: node:20
+            """;
+        var path = Path.Combine(Path.GetTempPath(), "wip.yml");
+        Assert.Null(new Config(YamlLoader.LoadText(requested, allowAliases: false, path), path).Sync);
+        Assert.NotNull(new Config(YamlLoader.LoadText(requested + "\nsync: {}\n", allowAliases: false, path), path).Sync);
+
+        var tape = ReadTape("wip-init-ai");
+        var request = Regex.Match(tape, @"^Type@\S+ ""(One dependency named app:.*)""$", RegexOptions.Multiline);
+        Assert.True(request.Success, "docs/tapes/wip-init-ai.tape types no init request");
+        Assert.EndsWith("Use only the keys version, mode, container and dependencies.", request.Groups[1].Value);
+        var keys = Regex.Match(ReadFile(Path.Combine(TapesDirectory, "llm-take.sh")), "^init_keys='([^']+)'$", RegexOptions.Multiline);
+        Assert.True(keys.Success, "docs/tapes/llm-take.sh does not check the saved keys");
+        Assert.Equal("container dependencies mode version", keys.Groups[1].Value);
+        // A wip that exits with an error ends the wait instead of holding the take for it.
+        Assert.Contains(@"Wait+Line@330s /Save this wip\.yml\? \[y\/N\]|^container\$\s*$/", tape);
     }
 
     /// <summary>
@@ -269,7 +310,10 @@ public class WikiTapeTests
     public void RecordingWorkflowStreamsTheTakeLogsToTheJobLog()
     {
         var workflow = ReadFile(Path.Combine(TapesDirectory, "..", "..", ".github", "workflows", "record-tapes.yml"));
-        Assert.Contains("tail -n +1 -F \"$1\"", workflow);
+        Assert.Contains("tail -s 0.2 -n +1 -F \"$1\"", workflow);
+        // Model output in the logs must not run as workflow commands.
+        Assert.Contains("::stop-commands::%s", workflow);
+        Assert.Contains("printf '\\n::%s::\\n' \"$follow_token\"", workflow);
         foreach (var log in new[] { "prepare_log", "vhs_log" })
         {
             Assert.Matches(
@@ -291,9 +335,12 @@ public class WikiTapeTests
         var inside = Regex.Matches(tape, "^Type.*\\bwip (help|init)\\b.*$", RegexOptions.Multiline);
         Assert.NotEmpty(inside);
         Assert.All(inside, line => Assert.Contains("timeout --foreground ", line.Value));
-        // llm-take.sh verify reads the exit status the hidden teardown leaves behind.
-        var hidden = tape[tape.LastIndexOf("\nHide\n", StringComparison.Ordinal)..];
-        Assert.Contains("echo $? > /tmp/take.status; exit", hidden);
+        // The visible command's output goes to /tmp/take.out for llm-take.sh verify.
+        Assert.All(inside, line => Assert.Contains(" 2>&1 | tee /tmp/take.out", line.Value));
+        // llm-take.sh verify reads wip's exit status, which the hidden teardown leaves behind.
+        var hide = tape.LastIndexOf("\nHide\n", StringComparison.Ordinal);
+        Assert.True(hide >= 0, $"docs/tapes/{slug}.tape has no hidden teardown");
+        Assert.Contains("echo ${PIPESTATUS[0]} > /tmp/take.status; exit", tape[hide..]);
     }
 
     // GIFs are binary assets: their presence is checked above, never their bytes as text.
