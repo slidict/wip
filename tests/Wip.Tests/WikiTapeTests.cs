@@ -500,6 +500,12 @@ public class WikiTapeTests
             Assert.Contains(resource, takeScript);
         }
         Assert.Contains("-File docs/tapes/wslc-present.ps1", takeScript);
+        // One slow wslc or PowerShell start must not fail the cleanup: every check goes through
+        // check_bounded, which tries a timed-out check again inside the workflow's limit.
+        Assert.DoesNotMatch(@"(?<![-\w])timeout 30 ", takeScript);
+        Assert.Equal(3, Regex.Matches(takeScript, @"\bcheck_bounded (wip|powershell) ").Count);
+        Assert.Contains("check_deadline=$(( ${LLM_CLEANUP_TIMEOUT_SECONDS:-600} - 20 ))", takeScript);
+        Assert.Contains("(( status == 124 )) || break", takeScript);
 
         var helper = ReadFile(Path.Combine(TapesDirectory, "wslc-present.ps1"));
         Assert.Contains("wslc list --all --filter \"name=$Name\" --format json", helper);

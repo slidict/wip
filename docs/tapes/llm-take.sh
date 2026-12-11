@@ -3,8 +3,11 @@
 # recording directory after VHS, whether the take succeeded or not.
 #   bash docs/tapes/llm-take.sh verify SLUG  # the visible wip command exited 0 and did what was asked
 #   bash docs/tapes/llm-take.sh cleanup      # remove both sandboxes, the volume, the networks
-# cleanup appends what it removed and what is left to llm-cleanup.log. Its per-command limits
-# add up to 570 seconds (3 x 120 to destroy, 7 x 30 to check); verify's to 240 (4 x 60).
+# cleanup appends what it removed and what is left to llm-cleanup.log. It destroys under 120
+# seconds a command (3 x 120), then checks under 30 seconds a command (7 x 30): a check that
+# times out is tried again, up to 3 attempts, while cleanup stays 20 seconds inside
+# LLM_CLEANUP_TIMEOUT_SECONDS (600 when unset), the workflow's limit on it. verify's
+# per-command limits add up to 240 seconds (4 x 60).
 set -uo pipefail
 # Git Bash would rewrite the container paths below for the native wip.exe.
 export MSYS_NO_PATHCONV=1
@@ -126,8 +129,33 @@ verify() {
   printf '%s: the visible command exited 0 and its result matches the request\n' "$slug"
 }
 
+# Runs one of cleanup's checks under a 30-second limit and prints its output. One slow wslc
+# or PowerShell start must not fail the cleanup, so a check that timed out (124) runs again,
+# up to 3 attempts, each also bounded by what is left before check_deadline. Returns the
+# last attempt's status: 124 when every attempt timed out or no time was left.
+check_bounded() {
+  local attempt limit output status=124
+  for attempt in 1 2 3; do
+    limit=$(( check_deadline - SECONDS ))
+    (( limit <= 30 )) || limit=30
+    if (( limit <= 0 )); then
+      printf 'no time left to check: %s\n' "$*" >&2
+      break
+    fi
+    status=0
+    output=$(timeout "$limit" "$@") || status=$?
+    (( status == 124 )) || break
+    printf 'timed out after %s seconds (attempt %s of 3): %s\n' "$limit" "$attempt" "$*" >&2
+  done
+  if (( status != 124 )); then
+    printf '%s\n' "$output"
+  fi
+  return "$status"
+}
+
 cleanup() {
   local failed=0 sandbox state name label kind backend present
+  check_deadline=$(( ${LLM_CLEANUP_TIMEOUT_SECONDS:-600} - 20 ))
   {
     printf '== cleanup %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     # Resource names come from the namespace and the declared names, so the fixture
@@ -149,11 +177,11 @@ cleanup() {
 
     # Check what is left rather than trust the exit codes above.
     for sandbox in llm llm-pull; do
-      state=$(timeout 30 wip --config "$config" sandbox status "$sandbox" | cut -f2)
+      state=$(check_bounded wip --config "$config" sandbox status "$sandbox" | cut -f2)
       printf 'sandbox %s: %s\n' "$sandbox" "${state:-unknown}"
       [[ $state == 'not found' ]] || failed=1
     done
-    state=$(timeout 30 wip --config "$config" volume status llm-models | cut -f2)
+    state=$(check_bounded wip --config "$config" volume status llm-models | cut -f2)
     printf 'volume llm-models: %s\n' "${state:-unknown}"
     [[ $state == 'not found' ]] || failed=1
     # The backend names wip derives for the two declared networks, the egress uplink and
@@ -166,7 +194,7 @@ cleanup() {
       "gateway of llm-egress:container:wip-g-$(hash40 "$namespace:gateway:llm-egress")"; do
       IFS=: read -r label kind backend <<< "$name"
       present=0
-      timeout 30 powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/wslc-present.ps1 \
+      check_bounded powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/wslc-present.ps1 \
         -Kind "$kind" -Name "$backend" || present=$?
       case $present in
         0) printf '%s: still exists\n' "$label"; failed=1 ;;

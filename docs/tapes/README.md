@@ -310,6 +310,9 @@ not committed: the workflow keeps its GIF in `logs/` as `SLUG.unverified.gif`.
 and appends the result to `llm-cleanup.log` (`cleanup: complete` or `cleanup: incomplete`).
 For the networks and the gateway it runs `docs/tapes/wslc-present.ps1`, which reads wslc's
 JSON output the way wip does, since the table output can cut long names short.
+Each check has 30 seconds. A check that runs out of time is tried again, up to three
+attempts, while cleanup stays 20 seconds inside `LLM_CLEANUP_TIMEOUT_SECONDS`; only when
+every attempt runs out does the log say `could not check (exit 124)`.
 The workflow runs verify after a successful take and cleanup after every local AI take,
 even when preparation or VHS failed, each under its own limit (`LLM_VERIFY_TIMEOUT_SECONDS`,
 `LLM_CLEANUP_TIMEOUT_SECONDS`), and adds `llm-cleanup.log` to the artifact's `logs/`.
