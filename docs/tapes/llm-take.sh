@@ -4,7 +4,7 @@
 #   bash docs/tapes/llm-take.sh verify SLUG  # the visible wip command exited 0 and did what was asked
 #   bash docs/tapes/llm-take.sh cleanup      # remove both sandboxes, the volume, the networks
 # cleanup appends what it removed and what is left to llm-cleanup.log. Its per-command limits
-# add up to 570 seconds (3 x 120 to destroy, 7 x 30 to check); verify's to 180 (3 x 60).
+# add up to 570 seconds (3 x 120 to destroy, 7 x 30 to check); verify's to 240 (4 x 60).
 set -uo pipefail
 # Git Bash would rewrite the container paths below for the native wip.exe.
 export MSYS_NO_PATHCONV=1
@@ -23,6 +23,48 @@ hash40() {
 help_answer_pattern='wip sandbox stop'
 # The only top-level keys the init request allows, sorted.
 init_keys='container dependencies mode version'
+# The one dependency the init request asks for, as key=value lines (list items as key[]=)
+# in sorted order, from the dependencies block wip config prints.
+init_dependency=$'app.command=npm start\napp.image=node:20\napp.ports[]=3000:3000\napp.volumes[]=.:/app\napp.workdir=/app'
+
+# Checks the init take's saved wip.yml ($1) and wip config's output for it ($2) against the
+# request: only the keys it names, and exactly the dependency it describes.
+check_init() {
+  local saved=$1 effective=$2 keys dependency line
+  # An empty sync: still turns sync on, so the saved file's own top-level keys are compared,
+  # not wip config's, which leaves out keys wip ignores. Every unindented line that is not a
+  # comment or a document marker counts, its key without quotes or spaces, so "sync": {},
+  # 'sync': {} and sync : {} count as sync. A line that is not a key: value pair keeps its
+  # whole text and fails the comparison.
+  keys=$(grep -vE '^([[:space:]]|#|---|\.\.\.|$)' <<< "$saved" | sed -E 's/^([^:]*):.*$/\1/' |
+    tr -d "\"' \t" | sort -u | paste -sd ' ' -)
+  if [[ $keys != "$init_keys" ]]; then
+    printf 'wip-init-ai: top-level keys are "%s", the request allows only "%s"\n' "$keys" "$init_keys" >&2
+    return 1
+  fi
+  for line in 'mode: container' 'container: app' 'sync: ~'; do
+    if ! grep -qxF -- "$line" <<< "$effective"; then
+      printf 'wip-init-ai: wip config does not show "%s"\n' "$line" >&2
+      return 1
+    fi
+  done
+  # The dependencies block, flattened: a name at two spaces, its keys at four, list items
+  # as "- " at four. Anything deeper, or a list of mappings, comes out as "?" and fails.
+  dependency=$(awk '
+    /^dependencies:$/ { on = 1; next }
+    !on { next }
+    /^[^ ]/ { exit }
+    /^  [^ -][^:]*:$/ { name = substr($0, 3, length($0) - 3); next }
+    /^    [^ -][^:]*:$/ { key = name "." substr($0, 5, length($0) - 5); next }
+    /^    [^ -][^:]*: / { i = index($0, ": "); print name "." substr($0, 5, i - 5) "=" substr($0, i + 2); next }
+    /^    - [^ ]/ && $0 !~ /^    - [^ ]*: / { print key "[]=" substr($0, 7); next }
+    { print "?" $0 }
+  ' <<< "$effective" | LC_ALL=C sort)
+  if [[ $dependency != "$init_dependency" ]]; then
+    printf 'wip-init-ai: the saved dependencies do not match the request:\n%s\n' "$dependency" >&2
+    return 1
+  fi
+}
 
 # Runs a command in llm, bounded, without the carriage returns wslc adds.
 in_llm() {
@@ -33,7 +75,7 @@ in_llm() {
 # (/tmp/take.status from the image's timeout, /tmp/take.out from tee), then what the take
 # must have produced. The output goes to the take log whether or not the checks pass.
 verify() {
-  local slug=${1:?Usage: llm-take.sh verify SLUG} status output folded saved keys
+  local slug=${1:?Usage: llm-take.sh verify SLUG} status output folded saved effective
   case $slug in
     wip-help-ai|wip-init-ai) ;;
     *)
@@ -71,23 +113,12 @@ verify() {
       fi
       # wip validated it before saving; the take log keeps it.
       printf 'wip-init-ai: saved /work/demo-app/wip.yml:\n%s\n' "$saved"
-      # The request asks for these keys only: an empty sync: still turns sync on. Every
-      # unindented line that is not a comment or a document marker counts, its key without
-      # quotes or spaces, so "sync": {} and sync : {} count as sync. A line that is not a
-      # key: value pair keeps its whole text and fails the comparison.
-      keys=$(grep -vE '^([[:space:]]|#|---|\.\.\.|$)' <<< "$saved" | sed -E 's/^([^:]*):.*$/\1/' |
-        tr -d "\"' \t" | sort -u | paste -sd ' ' -)
-      if [[ $keys != "$init_keys" ]]; then
-        printf 'wip-init-ai: top-level keys are "%s", the request allows only "%s"\n' "$keys" "$init_keys" >&2
+      # wip config prints the file as wip parsed it, quoting and flow style normalized.
+      if ! effective=$(in_llm wip --config /work/demo-app/wip.yml config) || [[ -z $effective ]]; then
+        echo 'wip-init-ai: wip config could not read the saved wip.yml' >&2
         return 1
       fi
-      local expected
-      for expected in 'image: "?node:20"?$' 'workdir: "?/app"?$' '\.:/app' 'command: "?npm start"?$' '3000:3000'; do
-        if ! grep -Eq -- "$expected" <<< "$saved"; then
-          printf 'wip-init-ai: the saved wip.yml does not match the request (%s)\n' "$expected" >&2
-          return 1
-        fi
-      done
+      check_init "$saved" "$effective" || return 1
       ;;
   esac
   printf '%s: the visible command exited 0 and its result matches the request\n' "$slug"
@@ -160,8 +191,10 @@ fi
 case ${1:-} in
   verify) verify "${2:-}" ;;
   cleanup) cleanup ;;
+  # The init take's check alone, on files: SAVED is a wip.yml, EFFECTIVE its wip config output.
+  check-init) check_init "$(< "${2:?Usage: llm-take.sh check-init SAVED EFFECTIVE}")" "$(< "${3:?Usage: llm-take.sh check-init SAVED EFFECTIVE}")" ;;
   *)
-    echo 'Usage: bash docs/tapes/llm-take.sh verify SLUG | cleanup' >&2
+    echo 'Usage: bash docs/tapes/llm-take.sh verify SLUG | cleanup | check-init SAVED EFFECTIVE' >&2
     exit 2
     ;;
 esac

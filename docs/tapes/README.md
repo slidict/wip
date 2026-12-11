@@ -298,8 +298,12 @@ does not replace it. The hidden teardown leaves the sandbox.
 `bash docs/tapes/llm-take.sh verify SLUG` prints `/tmp/take.out` into the take log and fails
 unless the status is 0 and the result matches the request: for help, the output shows
 `manual: cached` and names `wip sandbox stop`; for init, the saved `wip.yml`, also printed,
-has only the `version`, `mode`, `container` and `dependencies` keys and the requested
-image, workdir, volume, command and port. The check reads the captured output, not the
+has only the `version`, `mode`, `container` and `dependencies` keys, however they are
+quoted, and `wip config` shows it as mode `container` with container `app` and exactly one
+dependency, `app`, with exactly the requested image, workdir, volume, command and port and
+no other setting. Comparing `wip config`'s output, not the saved text, accepts any YAML
+quoting or key order. `bash docs/tapes/llm-take.sh check-init SAVED EFFECTIVE` runs that
+comparison alone on a saved file and its `wip config` output. The check reads the captured output, not the
 screen, which VHS stops reading once the output scrolls. A take that fails verification is
 not committed: the workflow keeps its GIF in `logs/` as `SLUG.unverified.gif`.
 `bash docs/tapes/llm-take.sh cleanup` destroys both sandboxes, the volume, both networks and the egress gateway, then checks that each is gone

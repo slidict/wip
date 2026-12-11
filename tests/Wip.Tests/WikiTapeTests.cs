@@ -301,6 +301,120 @@ public class WikiTapeTests
         Assert.Equal("container dependencies mode version", keys.Groups[1].Value);
         // A wip that exits with an error ends the wait instead of holding the take for it.
         Assert.Contains(@"Wait+Line@330s /Save this wip\.yml\? \[y\/N\]|^container\$\s*$/", tape);
+        // verify compares the file as wip config prints it, not the saved text.
+        Assert.Contains("in_llm wip --config /work/demo-app/wip.yml config", ReadFile(Path.Combine(TapesDirectory, "llm-take.sh")));
+    }
+
+    private const string InitRequested = """
+        version: 1
+        mode: container
+        container: app
+        dependencies:
+          app:
+            image: node:20
+            workdir: /app
+            volumes:
+              - .:/app
+            command: npm start
+            ports:
+              - 3000:3000
+
+        """;
+
+    /// <summary>What the init take's request allows: any YAML quoting, key order or flow style.</summary>
+    public static IEnumerable<object[]> InitAcceptedCases =>
+    [
+        ["plain", InitRequested],
+        ["double quoted", """
+            "version": 1
+            mode: "container"
+            container: "app"
+            dependencies:
+              "app":
+                image: "node:20"
+                workdir: "/app"
+                volumes: [".:/app"]
+                command: "npm start"
+                ports: ["3000:3000"]
+            """],
+        ["single quoted, reordered", """
+            # generated
+            version: 1
+            mode: 'container'
+            container: 'app'
+            dependencies:
+              app:
+                command: 'npm start'
+                ports:
+                - '3000:3000'
+                image: 'node:20'
+                volumes:
+                - '.:/app'
+                workdir: '/app'
+            """],
+    ];
+
+    /// <summary>What it does not: extra keys however quoted, near-miss values, more dependencies.</summary>
+    public static IEnumerable<object[]> InitRejectedCases =>
+    [
+        ["single-quoted sync key", InitRequested + "'sync': {}\n"],
+        ["double-quoted sync key", InitRequested + "\"sync\": {}\n"],
+        ["spaced sync key", InitRequested + "sync : {}\n"],
+        ["longer host port", InitRequested.Replace("- 3000:3000", "- 13000:3000")],
+        ["second port", InitRequested.Replace("- 3000:3000", "- 3000:3000\n      - 9229:9229")],
+        ["other image", InitRequested.Replace("node:20", "node:20-alpine")],
+        ["longer command", InitRequested.Replace("npm start", "npm start --watch")],
+        ["extra dependency", InitRequested + "  redis:\n    image: redis:7\n"],
+        ["extra dependency key", InitRequested.Replace("    image: node:20", "    image: node:20\n    restart: always")],
+    ];
+
+    /// <summary>
+    /// llm-take.sh's init check, run on the saved text and what wip config prints for it
+    /// (Config.ToMapping through YamlWriter, as CliContext.ShowConfig does).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(InitAcceptedCases))]
+    public void InitAiCheckAcceptsTheRequestedConfig(string name, string saved) =>
+        Assert.True(RunInitCheck(saved) == 0, $"the init check rejects the {name} case");
+
+    [Theory]
+    [MemberData(nameof(InitRejectedCases))]
+    public void InitAiCheckRejectsWhatTheRequestDoesNotAskFor(string name, string saved) =>
+        Assert.True(RunInitCheck(saved) == 1, $"the init check does not reject the {name} case");
+
+    private static int RunInitCheck(string saved)
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "The check runs llm-take.sh with bash");
+        var directory = Directory.CreateTempSubdirectory("wip-init-check-");
+        try
+        {
+            var savedPath = Path.Combine(directory.FullName, "wip.yml");
+            File.WriteAllText(savedPath, saved);
+            var config = new Config(YamlLoader.LoadText(saved, allowAliases: false, savedPath), savedPath);
+            var effectivePath = Path.Combine(directory.FullName, "effective.yml");
+            File.WriteAllText(effectivePath, YamlWriter.Dump(config.ToMapping()));
+
+            var start = new System.Diagnostics.ProcessStartInfo("bash")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            foreach (var argument in new[] { Path.Combine(TapesDirectory, "llm-take.sh"), "check-init", savedPath, effectivePath })
+            {
+                start.ArgumentList.Add(argument);
+            }
+            using var process = System.Diagnostics.Process.Start(start)!;
+            var stdout = process.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
+            var stderr = process.StandardError.ReadToEndAsync(TestContext.Current.CancellationToken);
+            process.WaitForExit();
+            _ = stdout.Result;
+            _ = stderr.Result;
+            return process.ExitCode;
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
     }
 
     /// <summary>
