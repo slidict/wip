@@ -310,7 +310,7 @@ public class WikiTapeTests
     public void RecordingWorkflowStreamsTheTakeLogsToTheJobLog()
     {
         var workflow = ReadFile(Path.Combine(TapesDirectory, "..", "..", ".github", "workflows", "record-tapes.yml"));
-        Assert.Contains("tail -s 0.2 -n +1 -F \"$1\"", workflow);
+        Assert.Contains("tail -n +1 -F \"$1\"", workflow);
         // Model output in the logs must not run as workflow commands.
         Assert.Contains("::stop-commands::%s", workflow);
         Assert.Contains("printf '\\n::%s::\\n' \"$follow_token\"", workflow);

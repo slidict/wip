@@ -209,13 +209,13 @@ jobs:
           follow_log() {
             follow_token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
             printf '== %s: %s\n::stop-commands::%s\n' "$slug" "${1##*/}" "$follow_token"
-            tail -s 0.2 -n +1 -F "$1" 2> /dev/null &
+            tail -n +1 -F "$1" 2> /dev/null &
             follow_pid=$!
           }
           stop_follow() {
-            # tail polls every 0.2 seconds where inotify is missing; let it copy the last
-            # lines first.
-            sleep 1
+            # tail polls once a second where inotify is missing (with a 0.2-second poll, the
+            # AI takes stalled before their first command); let it copy the last lines first.
+            sleep 2
             kill "$follow_pid" 2> /dev/null || true
             wait "$follow_pid" 2> /dev/null || true
             printf '\n::%s::\n' "$follow_token"
