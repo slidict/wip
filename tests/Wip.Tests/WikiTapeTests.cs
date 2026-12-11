@@ -254,7 +254,8 @@ public class WikiTapeTests
         var takeScript = ReadFile(Path.Combine(TapesDirectory, "llm-take.sh"));
         var check = Regex.Match(takeScript, @"^help_answer_pattern='([^']+)'$", RegexOptions.Multiline);
         Assert.True(check.Success, "docs/tapes/llm-take.sh does not check the help answer");
-        Assert.Contains("tr -s '[:space:]' ' ' <<< \"$output\" | grep -q -- \"$help_answer_pattern\"", takeScript);
+        Assert.Contains("folded=$(tr -s '[:space:]' ' ' <<< \"$output\")", takeScript);
+        Assert.Contains("grep -qF -- \"$help_answer_pattern\" <<< \"$folded\"", takeScript);
         // Fixed-string grep on the folded answer, as llm-take.sh runs it.
         static string Fold(string text) => Regex.Replace(text, @"\s+", " ");
         var pattern = check.Groups[1].Value;
@@ -310,7 +311,7 @@ public class WikiTapeTests
     public void RecordingWorkflowStreamsTheTakeLogsToTheJobLog()
     {
         var workflow = ReadFile(Path.Combine(TapesDirectory, "..", "..", ".github", "workflows", "record-tapes.yml"));
-        Assert.Contains("tail -n +1 -F \"$1\"", workflow);
+        Assert.Contains("tail -c \"+${2:-1}\" -F \"$1\"", workflow);
         // Model output in the logs must not run as workflow commands.
         Assert.Contains("::stop-commands::%s", workflow);
         Assert.Contains("printf '\\n::%s::\\n' \"$follow_token\"", workflow);
@@ -320,6 +321,13 @@ public class WikiTapeTests
                 $@"follow_log ""\${log}""\s+timeout [^\n]*\n[^\n]*> ""\${log}"" 2>&1 \|\| status=\$\?\s+stop_follow",
                 workflow);
         }
+        // What the local AI takes' verify and cleanup write is streamed too.
+        Assert.Matches(
+            @"follow_log ""\$vhs_log"" [^\n]*\n\s+timeout [^\n]*\n[^\n]*llm-take\.sh verify ""\$slug"" >> ""\$vhs_log"" 2>&1 \|\| verify_status=\$\?\s+stop_follow",
+            workflow);
+        Assert.Matches(
+            @"follow_log llm-cleanup\.log ""\$from""\s+timeout [^\n]*\n[^\n]*llm-take\.sh cleanup \|\| cleanup_status=\$\?\s+stop_follow",
+            workflow);
     }
 
     [Theory]
@@ -340,7 +348,48 @@ public class WikiTapeTests
         // llm-take.sh verify reads wip's exit status, which the hidden teardown leaves behind.
         var hide = tape.LastIndexOf("\nHide\n", StringComparison.Ordinal);
         Assert.True(hide >= 0, $"docs/tapes/{slug}.tape has no hidden teardown");
-        Assert.Contains("echo ${PIPESTATUS[0]} > /tmp/take.status; exit", tape[hide..]);
+        if (slug == "wip-init-ai")
+        {
+            // A wip that ends before the save question leaves the typed y to the shell, whose
+            // status is not wip's: only the two-stage wip | tee pipeline records a status.
+            Assert.Contains(
+                "s=(${PIPESTATUS[@]}); if (( ${#s[@]} == 2 )); then echo ${s[0]}; else echo early; fi > /tmp/take.status; exit",
+                tape[hide..]);
+            Assert.Contains("if [[ $status == early ]]; then", ReadFile(Path.Combine(TapesDirectory, "llm-take.sh")));
+        }
+        else
+        {
+            Assert.Contains("echo ${PIPESTATUS[0]} > /tmp/take.status; exit", tape[hide..]);
+        }
+    }
+
+    /// <summary>
+    /// The recording step's limits must leave the job time for the steps before it and the
+    /// artifact upload, or a hung take cancels the job and both are lost.
+    /// </summary>
+    [Fact]
+    public void RecordingLimitsFitInsideTheJobTimeout()
+    {
+        var workflow = ReadFile(Path.Combine(TapesDirectory, "..", "..", ".github", "workflows", "record-tapes.yml"));
+        int Seconds(string name)
+        {
+            var match = Regex.Match(workflow, $@"^\s+{name}: '(\d+)'$", RegexOptions.Multiline);
+            Assert.True(match.Success, $"record-tapes.yml sets no {name}");
+            return int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        var timeout = Regex.Match(workflow, @"^    timeout-minutes: (\d+)$", RegexOptions.Multiline);
+        Assert.True(timeout.Success, "record-tapes.yml sets no job timeout");
+        // Diagnostics before the budget starts (about 8 minutes), then a local AI take started
+        // just before the budget ends, with the 60 + 20 seconds of kill-after margins.
+        var recording = 8 * 60 + Seconds("RECORD_BUDGET_SECONDS") + Seconds("PREPARE_TIMEOUT_SECONDS")
+            + Seconds("TAKE_TIMEOUT_SECONDS") + Seconds("LLM_VERIFY_TIMEOUT_SECONDS")
+            + Seconds("LLM_CLEANUP_TIMEOUT_SECONDS") + 80;
+        // At least 20 minutes for checkout, the .NET setup, restore, both publishes, WSLC,
+        // the recording tools and the upload.
+        Assert.True(
+            recording + 20 * 60 <= int.Parse(timeout.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) * 60,
+            $"the recording step can run {recording / 60} minutes, too close to the job timeout");
     }
 
     // GIFs are binary assets: their presence is checked above, never their bytes as text.

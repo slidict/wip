@@ -287,6 +287,8 @@ blocks that wip rejects, or an empty `sync:` that turns sync on with its default
 the cursor line for the save question or the shell prompt, so a wip that exits with an error
 ends the wait at once, and saves the result.
 The hidden teardown writes wip's exit status to `/tmp/take.status` and leaves the sandbox.
+When wip ended before the init take's save question, the typed `y` ran in the shell instead,
+and the teardown writes `early` there.
 `bash docs/tapes/llm-take.sh verify SLUG` prints `/tmp/take.out` into the take log and fails
 unless the status is 0 and the result matches the request: for help, the output shows
 `manual: cached` and names `wip sandbox stop`; for init, the saved `wip.yml`, also printed,
@@ -301,9 +303,10 @@ even when preparation or VHS failed, each under its own limit (`LLM_VERIFY_TIMEO
 `LLM_CLEANUP_TIMEOUT_SECONDS`), and adds `llm-cleanup.log` to the artifact's `logs/`.
 Preparation also runs cleanup first while `.llm-take` shows an earlier take was not cleaned
 up, and prints what that cleanup logged.
-The workflow copies each take's preparation and VHS logs into the job log as they are
-written, with workflow commands turned off, so the live job log keeps the progress even if
-the runner is lost before the artifact upload.
+The workflow copies each take's preparation and VHS logs, and for a local AI take what
+verify adds and `llm-cleanup.log`, into the job log as they are written, with workflow
+commands turned off, so the live job log keeps the progress even if the runner is lost
+before the artifact upload.
 
 The sync take uses PowerShell `Start-Job` with absolute file paths because jobs
 use a separate working directory. A hidden readiness marker confirms startup

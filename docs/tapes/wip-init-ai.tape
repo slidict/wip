@@ -48,8 +48,8 @@ Enter
 # Line, not Screen: the generated wip.yml fills the terminal, and once it scrolls, Wait+Screen
 # no longer sees the newest rows. The prompt stays on the cursor line. The shell prompt ends
 # the wait too, so a wip that exits with an error does not hold the take for the full wait;
-# the "y" below then goes to the shell, the status is not 0, and verify fails with wip's
-# output from /tmp/take.out.
+# the "y" below then goes to the shell, the teardown records that, and verify fails with
+# wip's output from /tmp/take.out.
 Wait+Line@330s /Save this wip\.yml\? \[y\/N\]|^container\$\s*$/
 Sleep 3s
 
@@ -59,7 +59,9 @@ Wait+Line@30s /^container\$\s*$/
 Sleep 4s
 
 Hide
-# llm-take.sh verify reads this status after the take: wip's, not tee's.
-Type@0ms "echo ${PIPESTATUS[0]} > /tmp/take.status; exit"
+# llm-take.sh verify reads this status after the take: wip's, not tee's. Only the wip | tee
+# pipeline leaves two statuses. One means wip ended before its save question and the typed y
+# ran in the shell, whose status is not wip's: write early instead.
+Type@0ms "s=(${PIPESTATUS[@]}); if (( ${#s[@]} == 2 )); then echo ${s[0]}; else echo early; fi > /tmp/take.status; exit"
 Enter
 Sleep 2s

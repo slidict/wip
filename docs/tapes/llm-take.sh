@@ -17,8 +17,9 @@ hash40() {
 }
 
 # What the help answer must say: the command the manual gives for "How do I stop a sandbox?"
-# (it stops the container and keeps it and its mounts). Checked on the captured answer with
-# whitespace runs folded to one space, so a line break inside it does not matter.
+# (it stops the container and keeps it and its mounts). Checked as a fixed string on the
+# captured answer with whitespace runs folded to one space, so a line break inside it does
+# not matter.
 help_answer_pattern='wip sandbox stop'
 # The only top-level keys the init request allows, sorted.
 init_keys='container dependencies mode version'
@@ -32,10 +33,23 @@ in_llm() {
 # (/tmp/take.status from the hidden teardown, /tmp/take.out from tee), then what the take
 # must have produced. The output goes to the take log whether or not the checks pass.
 verify() {
-  local slug=${1:?Usage: llm-take.sh verify SLUG} status output saved keys
+  local slug=${1:?Usage: llm-take.sh verify SLUG} status output folded saved keys
+  case $slug in
+    wip-help-ai|wip-init-ai) ;;
+    *)
+      printf 'unknown local AI take: %s\n' "$slug" >&2
+      return 2
+      ;;
+  esac
   status=$(in_llm cat /tmp/take.status | tr -d '\n')
   output=$(in_llm cat /tmp/take.out)
   printf '%s: output of the visible command:\n%s\n' "$slug" "${output:-(none)}"
+  # The init take's teardown writes "early" when wip ended before its save question: the
+  # typed y then ran in the shell, so wip's own status is gone and its output above says why.
+  if [[ $status == early ]]; then
+    printf '%s: wip exited before its save question (its output is above)\n' "$slug" >&2
+    return 1
+  fi
   if [[ $status != 0 ]]; then
     printf '%s: the visible command exited %s (124: timeout), or the take did not finish\n' \
       "$slug" "${status:-nothing}" >&2
@@ -47,7 +61,10 @@ verify() {
         echo 'wip-help-ai: the answer was not grounded in the cached manual' >&2
         return 1
       fi
-      if ! tr -s '[:space:]' ' ' <<< "$output" | grep -q -- "$help_answer_pattern"; then
+      # Folded first, not piped: grep -q stops at the first match, and a tr still writing a
+      # long answer would then fail the pipeline with SIGPIPE under pipefail.
+      folded=$(tr -s '[:space:]' ' ' <<< "$output")
+      if ! grep -qF -- "$help_answer_pattern" <<< "$folded"; then
         printf 'wip-help-ai: the answer does not name `%s`\n' "$help_answer_pattern" >&2
         return 1
       fi
@@ -60,8 +77,12 @@ verify() {
       fi
       # wip validated it before saving; the take log keeps it.
       printf 'wip-init-ai: saved /work/demo-app/wip.yml:\n%s\n' "$saved"
-      # The request asks for these keys only: an empty sync: still turns sync on.
-      keys=$(grep -oE '^[A-Za-z_]+:' <<< "$saved" | tr -d ':' | sort -u | paste -sd ' ' -)
+      # The request asks for these keys only: an empty sync: still turns sync on. Every
+      # unindented line that is not a comment or a document marker counts, its key without
+      # quotes or spaces, so "sync": {} and sync : {} count as sync. A line that is not a
+      # key: value pair keeps its whole text and fails the comparison.
+      keys=$(grep -vE '^([[:space:]]|#|---|\.\.\.|$)' <<< "$saved" | sed -E 's/^([^:]*):.*$/\1/' |
+        tr -d "\"' \t" | sort -u | paste -sd ' ' -)
       if [[ $keys != "$init_keys" ]]; then
         printf 'wip-init-ai: top-level keys are "%s", the request allows only "%s"\n' "$keys" "$init_keys" >&2
         return 1
@@ -79,7 +100,7 @@ verify() {
 }
 
 cleanup() {
-  local failed=0 sandbox state networks containers name
+  local failed=0 sandbox state networks containers name gateway
   {
     printf '== cleanup %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     # Resource names come from the namespace and the declared names, so the fixture
@@ -110,7 +131,10 @@ cleanup() {
     [[ $state == 'not found' ]] || failed=1
     # The backend names wip derives for the two declared networks, the egress uplink and
     # the gateway container (NetworkLifecycle.BackendName, EgressGateway).
-    if networks=$(timeout 30 wslc network list) && containers=$(timeout 30 wslc list --all); then
+    # The gateway is looked up by its full name in JSON: the table cuts names short.
+    gateway="wip-g-$(hash40 "$namespace:gateway:llm-egress")"
+    if networks=$(timeout 30 wslc network list) &&
+      containers=$(timeout 30 wslc list --all --filter "name=$gateway" --format json); then
       for name in \
         "network llm-internal:wip-n-$(hash40 "$namespace:network:llm-internal")" \
         "network llm-egress:wip-n-$(hash40 "$namespace:network:llm-egress")" \
@@ -122,8 +146,8 @@ cleanup() {
           printf '%s: removed\n' "${name%%:*}"
         fi
       done
-      name="wip-g-$(hash40 "$namespace:gateway:llm-egress")"
-      if grep -q "$name" <<< "$containers"; then
+      # Older WSLC keeps a removed container as a deleted tombstone; wip treats it as gone.
+      if grep -E "\"Names\": *\"$gateway\"" <<< "$containers" | grep -qvE '"State": *"deleted"'; then
         echo 'gateway of llm-egress: still exists'
         failed=1
       else
@@ -143,6 +167,12 @@ cleanup() {
   return "$failed"
 }
 
+# Both commands read and write files in the current directory and act on the wip-tapes
+# namespace, so they run only in the recording directory, as prepare.sh does.
+if [[ ${1:-} == verify || ${1:-} == cleanup ]] && [[ ! -f .wip-tapes-recording ]]; then
+  echo 'Run this from the recording directory (README.md), which has .wip-tapes-recording.' >&2
+  exit 2
+fi
 case ${1:-} in
   verify) verify "${2:-}" ;;
   cleanup) cleanup ;;

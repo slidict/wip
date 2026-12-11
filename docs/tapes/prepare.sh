@@ -48,7 +48,10 @@ fi
 # Its log is printed here, since the workflow keeps llm-cleanup.log only for AI takes and
 # the next AI take's preparation replaces it.
 if [[ -f .llm-take ]]; then
-  cleanup_from=$(( $(wc -l < llm-cleanup.log 2> /dev/null || echo 0) + 1 ))
+  cleanup_from=1
+  if [[ -f llm-cleanup.log ]]; then
+    cleanup_from=$(( $(wc -l < llm-cleanup.log) + 1 ))
+  fi
   cleanup_status=0
   bash docs/tapes/llm-take.sh cleanup || cleanup_status=$?
   echo 'Cleanup of the previous local AI take (llm-cleanup.log):'
@@ -114,13 +117,20 @@ if [[ $slug == wip-*-ai ]]; then
   }
   step 900 wip build
 
-  # Waits until ollama serve, the image's command, answers inside the sandbox.
+  # Waits until ollama serve, the image's command, answers inside the sandbox: at most $2
+  # seconds, and like step, never past llm_deadline.
   wait_for_ollama() {
-    local deadline=$(( SECONDS + $2 ))
-    until timeout 30 wip sandbox exec --timeout 20 "$1" -- ollama list > /dev/null 2>&1; do
-      if (( SECONDS >= deadline )); then
-        echo "ollama serve in $1 did not answer within $2 seconds" >&2
-        return 1
+    local deadline=$(( SECONDS + $2 )) left
+    (( deadline <= llm_deadline )) || deadline=$llm_deadline
+    while true; do
+      left=$(( deadline - SECONDS ))
+      if (( left <= 0 )); then
+        echo "prepare.sh: ollama serve in $1 did not answer within $2 seconds or the time left" >&2
+        return 124
+      fi
+      (( left <= 30 )) || left=30
+      if timeout "$left" wip sandbox exec --timeout 20 "$1" -- ollama list > /dev/null 2>&1; then
+        return 0
       fi
       sleep 2
     done

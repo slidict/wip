@@ -29,7 +29,8 @@ env:
 jobs:
   record:
     runs-on: windows-latest
-    timeout-minutes: 120
+    # Sized by the limits on the recording step below.
+    timeout-minutes: 135
 
     steps:
       - name: Check out repository
@@ -136,12 +137,13 @@ jobs:
         shell: bash
         env:
           SELECTED_TAPES: ${{ steps.selection.outputs.tapes }}
-          # Limits that keep a hung step from using up the 120-minute job, so the failure
+          # Limits that keep a hung step from using up the 135-minute job, so the failure
           # summary and the artifact upload still run. A take starting before the budget
           # ends can take up to PREPARE + TAKE + 60 seconds more, and a local AI take also
           # LLM_VERIFY + LLM_CLEANUP + 20: 1200 + 600 + 300 + 600 + 80 seconds, about 46
-          # minutes, which with the 55-minute budget and 8 minutes of diagnostics stays
-          # inside the job's 120.
+          # minutes. With the 55-minute budget and 8 minutes of diagnostics, this step can
+          # run 109 minutes, which leaves the job's 135 about 26 minutes for the steps
+          # before it (about 3 minutes in recent runs) and the upload.
           PREPARE_TIMEOUT_SECONDS: '1200'
           TAKE_TIMEOUT_SECONDS: '600'
           LLM_VERIFY_TIMEOUT_SECONDS: '300'
@@ -189,9 +191,15 @@ jobs:
           # A cleanup stopped by its limit leaves .llm-take, so the next take's preparation
           # runs it again.
           finish_llm_take() {
-            local cleanup_status=0
+            local cleanup_status=0 from=1
+            # cleanup appends to llm-cleanup.log, which can hold an earlier cleanup.
+            if [[ -f llm-cleanup.log ]]; then
+              from=$(( $(wc -c < llm-cleanup.log) + 1 ))
+            fi
+            follow_log llm-cleanup.log "$from"
             timeout --kill-after=10 "$LLM_CLEANUP_TIMEOUT_SECONDS" \
               bash docs/tapes/llm-take.sh cleanup || cleanup_status=$?
+            stop_follow
             if (( cleanup_status == 124 || cleanup_status == 137 )); then
               printf 'cleanup: stopped after its %s-second limit\n' "$LLM_CLEANUP_TIMEOUT_SECONDS" >> llm-cleanup.log
               failures+=("$slug (llm cleanup timed out)")
@@ -205,11 +213,12 @@ jobs:
           # Copies a take's log into the job log as it is written: the artifact upload never
           # runs when the runner is lost, but the live job log keeps what came before. The
           # logs hold model output, so workflow commands are off while they stream, under a
-          # token the log cannot know.
+          # token the log cannot know. From the start of the log, or from byte $2 for a log
+          # that already went to the job log.
           follow_log() {
             follow_token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
             printf '== %s: %s\n::stop-commands::%s\n' "$slug" "${1##*/}" "$follow_token"
-            tail -n +1 -F "$1" 2> /dev/null &
+            tail -c "+${2:-1}" -F "$1" 2> /dev/null &
             follow_pid=$!
           }
           stop_follow() {
@@ -358,8 +367,11 @@ jobs:
             fi
             if [[ $slug == wip-*-ai ]]; then
               verify_status=0
+              # The VHS output above already went to the job log; stream only what verify adds.
+              follow_log "$vhs_log" "$(( $(wc -c < "$vhs_log") + 1 ))"
               timeout --kill-after=10 "$LLM_VERIFY_TIMEOUT_SECONDS" \
                 bash docs/tapes/llm-take.sh verify "$slug" >> "$vhs_log" 2>&1 || verify_status=$?
+              stop_follow
               finish_llm_take
               if (( verify_status != 0 )); then
                 if (( verify_status == 124 || verify_status == 137 )); then
