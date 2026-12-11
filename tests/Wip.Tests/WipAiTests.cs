@@ -18,6 +18,16 @@ public class AiEnvironmentVariableCollection
 [Collection(AiEnvironmentVariableCollection.Name)]
 public class WipAiTests
 {
+    /// <summary>The generator wraps the CLI providers as well as the server, so the message names
+    /// neither.</summary>
+    [Fact]
+    public void AnIncompleteMarkdownBlockIsReportedForAnyProvider()
+    {
+        var exception = Assert.Throws<ConfigException>(() => WipAiGenerator.ExtractYaml("```yaml\nversion: 1"));
+
+        Assert.Equal("The AI provider returned an incomplete Markdown block", exception.Message);
+    }
+
     [Fact]
     public void AnalyzerCollectsOnlyAllowListedFilesAndBoundsInput()
     {
@@ -51,7 +61,7 @@ public class WipAiTests
             """);
 
         var result = new WipAiGenerator(provider).Generate(
-            "Run Rails", new ProjectSnapshot(directory.Path, []), null, path);
+            "Run Rails", new ProjectSnapshot(directory.Path, []), null, path, TestContext.Current.CancellationToken);
 
         Assert.Equal("container", new ConfigLoader(path: Write(path, result)).Load().Mode);
         Assert.Contains("User request:\nRun Rails", provider.Prompt);
@@ -679,7 +689,8 @@ public class WipAiTests
             """));
 
         var exception = Assert.Throws<ConfigException>(() => generator.Generate(
-            "anything", new ProjectSnapshot(directory.Path, []), null, Path.Combine(directory.Path, "wip.yml")));
+            "anything", new ProjectSnapshot(directory.Path, []), null, Path.Combine(directory.Path, "wip.yml"),
+            TestContext.Current.CancellationToken));
         Assert.Equal("container: must be a string", exception.Message);
     }
 
@@ -696,7 +707,8 @@ public class WipAiTests
             """));
 
         var exception = Assert.Throws<ConfigException>(() => generator.Generate(
-            "anything", new ProjectSnapshot(directory.Path, []), null, Path.Combine(directory.Path, "wip.yml")));
+            "anything", new ProjectSnapshot(directory.Path, []), null, Path.Combine(directory.Path, "wip.yml"),
+            TestContext.Current.CancellationToken));
         Assert.Equal("No dependencies.app entry (check container: in wip.yml)", exception.Message);
     }
 
@@ -707,7 +719,8 @@ public class WipAiTests
         var generator = new WipAiGenerator(new StubProvider("version: 999"));
 
         Assert.Throws<ConfigException>(() => generator.Generate(
-            "anything", new ProjectSnapshot(directory.Path, []), null, Path.Combine(directory.Path, "wip.yml")));
+            "anything", new ProjectSnapshot(directory.Path, []), null, Path.Combine(directory.Path, "wip.yml"),
+            TestContext.Current.CancellationToken));
     }
 
     private static string Write(string path, string content)

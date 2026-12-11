@@ -156,15 +156,22 @@ internal sealed partial class CliContext
             return;
         }
 
-        var rendered = new StringBuilder(report.Length);
-        foreach (var character in report)
+        output.Write(EscapeForTerminal(report));
+    }
+
+    /// <summary>Escapes control and format characters other than newline and tab as
+    /// <c>\uXXXX</c>, so text from outside wip cannot drive the terminal.</summary>
+    internal static string EscapeForTerminal(string text)
+    {
+        var rendered = new StringBuilder(text.Length);
+        foreach (var character in text)
         {
             if ((char.IsControl(character) && character is not ('\n' or '\t')) ||
                 char.GetUnicodeCategory(character) == UnicodeCategory.Format)
                 rendered.Append($"\\u{(int)character:x4}");
             else rendered.Append(character);
         }
-        output.Write(rendered.ToString());
+        return rendered.ToString();
     }
 
     // Only reports have a cap. Ordinary metadata and health probes retain their existing
