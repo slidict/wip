@@ -560,7 +560,7 @@ internal static class Program
         {
             Description = $"AI provider to check: {string.Join(", ", AiProviderSelection.ValueNames)} " +
                 $"(default: {AiProviderSelection.EnvironmentVariable} or openai-compatible; --url alone checks openai-compatible). " +
-                "For claude and codex only the executable is looked for",
+                "For claude and codex only the executable and administrator-managed configuration are checked",
         };
         var command = new Command("doctor", "Diagnose the development environment") { url, aiProvider };
         command.SetAction(parsed => context(parsed).Doctor(parsed.GetValue(url), parsed.GetValue(aiProvider)));
