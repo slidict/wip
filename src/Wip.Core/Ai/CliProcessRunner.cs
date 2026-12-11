@@ -34,7 +34,8 @@ internal sealed class CliStartException(string message, Exception inner) : WipEx
 /// Runs an AI CLI with stdin, stdout and stderr handled concurrently, so a child that fills one
 /// pipe while wip waits on another cannot deadlock. Byte limits apply while reading, before
 /// anything is held in memory. On timeout, caller cancellation, oversized output or a child that
-/// exits but leaves its pipes open, the process tree is killed and the pipes are closed; partial
+/// exits but leaves its pipes open, the process tree is killed, then the descendants left behind
+/// (see <see cref="CliLeftovers"/> for what each OS covers), and the pipes are closed; partial
 /// output is never returned.
 /// </summary>
 internal static class CliProcessRunner
@@ -82,15 +83,16 @@ internal static class CliProcessRunner
         catch (Exception exception) when (exception is Win32Exception or InvalidOperationException)
         {
             throw new CliStartException(
-                $"'{request.FileName}' was found but could not be started. Check that it is a native " +
+                $"'{request.FileName}' was found but could not be started. Check that it is an " +
                 "executable for this system and that you have permission to run it.", exception);
         }
 
         using (process)
+        using (var leftovers = CliLeftovers.Track(process))
         using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
             deadline.CancelAfter(request.Timeout);
-            var stdin = WriteInputAsync(process.StandardInput.BaseStream, request.StandardInput);
+            var stdin = WriteInputAsync(process.StandardInput.BaseStream, request.StandardInput, deadline.Token);
             var stdout = ReadLimitedAsync(process.StandardOutput.BaseStream, request.StdoutMaxBytes,
                 request.StdoutMaxLineBytes, deadline.Token);
             var stderr = ReadHeadAsync(process.StandardError.BaseStream, deadline.Token);
@@ -109,16 +111,18 @@ internal static class CliProcessRunner
                 }
 
                 await exit;
-                var reads = Task.WhenAll(stdout, stderr);
-                if (await Task.WhenAny(reads, Task.Delay(request.PipeDrainGrace ?? DefaultPipeDrainGrace, deadline.Token)) != reads)
+
+                // The stdin write is inside the same grace: a descendant that inherited stdin and
+                // never reads it would otherwise block the write, and wip, with no deadline.
+                var pipes = Task.WhenAll(stdout, stderr, stdin);
+                if (await Task.WhenAny(pipes, Task.Delay(request.PipeDrainGrace ?? DefaultPipeDrainGrace, deadline.Token)) != pipes)
                 {
                     deadline.Token.ThrowIfCancellationRequested();
                     throw new WipException(
-                        $"'{Path.GetFileName(request.FileName)}' exited but left its output open; wip stopped waiting");
+                        $"'{Path.GetFileName(request.FileName)}' exited but left its input or output open; wip stopped waiting");
                 }
 
-                await reads;
-                await stdin;
+                await pipes;
                 completed = true;
                 return new CliProcessResult(process.ExitCode, Encoding.UTF8.GetString(await stdout), await stderr);
             }
@@ -131,14 +135,14 @@ internal static class CliProcessRunner
             {
                 if (!completed)
                 {
-                    Terminate(process);
+                    Terminate(process, leftovers);
                     Observe(stdin, stdout, stderr);
                 }
             }
         }
     }
 
-    private static async Task WriteInputAsync(Stream input, string? text)
+    private static async Task WriteInputAsync(Stream input, string? text, CancellationToken cancellationToken)
     {
         try
         {
@@ -147,8 +151,8 @@ internal static class CliProcessRunner
                 // UTF-8 without a byte order mark, so the first character the CLI reads is the
                 // prompt's own.
                 var bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(text);
-                await input.WriteAsync(bytes);
-                await input.FlushAsync();
+                await input.WriteAsync(bytes, cancellationToken);
+                await input.FlushAsync(cancellationToken);
             }
         }
         catch (IOException)
@@ -218,7 +222,7 @@ internal static class CliProcessRunner
         return Encoding.UTF8.GetString(kept, 0, keptCount);
     }
 
-    private static void Terminate(Process process)
+    private static void Terminate(Process process, CliLeftovers leftovers)
     {
         try
         {
@@ -240,11 +244,15 @@ internal static class CliProcessRunner
         {
         }
 
+        // Once the CLI has exited, its tree can no longer be found from it: stop what it left.
+        leftovers.Kill();
+
         // Closing our ends unblocks any read still waiting on a pipe a surviving grandchild holds.
         foreach (var close in new Action[]
                  {
                      () => process.StandardOutput.BaseStream.Dispose(),
                      () => process.StandardError.BaseStream.Dispose(),
+                     () => process.StandardInput.BaseStream.Dispose(),
                  })
         {
             try

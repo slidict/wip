@@ -83,7 +83,7 @@ public class AiCliProviderTests
         Assert.DoesNotContain("\n", exception.Message);
     }
 
-    // ---- fixed argv and the Q1-A gate defaults ----
+    // ---- fixed argv and the empty confirmed-version defaults ----
 
     [Fact]
     public void ArgvIsFixed()
@@ -104,8 +104,41 @@ public class AiCliProviderTests
     [Fact]
     public void ManagedConfigurationLocationsAreChecked()
     {
-        Assert.NotEmpty(new ClaudeCodeProvider().ManagedConfigurationPaths);
-        Assert.NotEmpty(new CodexProvider().ManagedConfigurationPaths);
+        Assert.NotEmpty(new ClaudeCodeProvider().ManagedConfigurationSources);
+        Assert.NotEmpty(new CodexProvider().ManagedConfigurationSources);
+    }
+
+    /// <summary>Claude Code reads managed policy from the registry on Windows, from managed
+    /// preferences on macOS, and under WSL from the Windows folder too.</summary>
+    [Fact]
+    public void ClaudeManagedSourcesCoverEveryPlaceItReadsPolicyFrom()
+    {
+        var sources = new ClaudeCodeProvider().ManagedConfigurationSources;
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Contains(@"HKLM\SOFTWARE\Policies\ClaudeCode", sources);
+            Assert.Contains(@"HKCU\SOFTWARE\Policies\ClaudeCode", sources);
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            Assert.Contains("/Library/Managed Preferences/com.anthropic.claudecode.plist", sources);
+        }
+        else
+        {
+            Assert.Contains("/etc/claude-code", sources);
+            Assert.Contains("/mnt/c/Program Files/ClaudeCode", sources);
+        }
+    }
+
+    [Fact]
+    public void FindManagedConfigurationNamesTheSourceThatExists()
+    {
+        var sources = new ClaudeCodeProvider().ManagedConfigurationSources;
+        var present = sources[^1];
+        var provider = new ClaudeCodeProvider(configurationExists: source => source == present);
+
+        Assert.Equal(present, provider.FindManagedConfiguration());
+        Assert.Null(new ClaudeCodeProvider(configurationExists: _ => false).FindManagedConfiguration());
     }
 
     // ---- environment ----
@@ -119,6 +152,10 @@ public class AiCliProviderTests
             ["PATH"] = "/usr/bin",
             ["CLAUDE_CONFIG_DIR"] = "/home/user/.claude",
             ["CODEX_HOME"] = "/home/user/.codex",
+            ["SSL_CERT_FILE"] = "/etc/ssl/corp.pem",
+            ["SSL_CERT_DIR"] = "/etc/ssl/certs",
+            ["NODE_EXTRA_CA_CERTS"] = "/etc/ssl/corp.pem",
+            ["CODEX_CA_CERTIFICATE"] = "/etc/ssl/corp.pem",
             ["ANTHROPIC_API_KEY"] = "sk-ant-dummy",
             ["ANTHROPIC_BASE_URL"] = "https://elsewhere.example",
             ["ANTHROPIC_MODEL"] = "other",
@@ -131,10 +168,14 @@ public class AiCliProviderTests
         Func<string, string?> lookup = name => source.GetValueOrDefault(name);
 
         var claude = new ClaudeCodeProvider(environment: lookup).BuildEnvironment();
-        Assert.Equal(new[] { "CLAUDE_CONFIG_DIR", "HOME", "PATH" }, claude.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(
+            new[] { "CLAUDE_CONFIG_DIR", "HOME", "NODE_EXTRA_CA_CERTS", "PATH", "SSL_CERT_DIR", "SSL_CERT_FILE" },
+            claude.Keys.Order(StringComparer.Ordinal));
 
         var codex = new CodexProvider(environment: lookup).BuildEnvironment();
-        Assert.Equal(new[] { "CODEX_HOME", "HOME", "PATH" }, codex.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(
+            new[] { "CODEX_CA_CERTIFICATE", "CODEX_HOME", "HOME", "PATH", "SSL_CERT_DIR", "SSL_CERT_FILE" },
+            codex.Keys.Order(StringComparer.Ordinal));
     }
 
     // ---- output: Claude ----
@@ -179,6 +220,18 @@ public class AiCliProviderTests
             $"{{\"type\":\"item.started\",\"item\":{{\"id\":\"9\",\"type\":\"{itemType}\"}}}}\n{{\"type\":\"turn.completed\"");
         var exception = Assert.Throws<WipException>(() => new CodexProvider().ParseOutput(stdout));
         Assert.Contains("tried to use a tool", exception.Message);
+    }
+
+    /// <summary>Codex's own error item is an error, not tool use, but still fails the run.</summary>
+    [Fact]
+    public void CodexReportsAnErrorItemAsAnError()
+    {
+        var stdout = CodexSuccess.Replace(
+            "{\"type\":\"turn.completed\"",
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"9\",\"type\":\"error\",\"message\":\"deprecated\"}}\n{\"type\":\"turn.completed\"");
+        var exception = Assert.Throws<WipException>(() => new CodexProvider().ParseOutput(stdout));
+        Assert.Contains("reported an error during its turn", exception.Message);
+        Assert.DoesNotContain("tool", exception.Message);
     }
 
     [Theory]
@@ -311,6 +364,85 @@ public class AiCliProviderTests
         var exception = Assert.Throws<WipException>(() => fake.Claude().Prepare(TestContext.Current.CancellationToken));
 
         Assert.Contains("did not report its version", exception.Message);
+    }
+
+    /// <summary>Only one whole line in the provider's own format counts: an update notice that
+    /// mentions a confirmed version must not let another version through.</summary>
+    [Theory]
+    [InlineData("claude", "A new version 9.9.9 is available\n1.0.0 (Claude Code)", "1.0.0 is not one of them")]
+    [InlineData("claude", "9.9.9 (Claude Code)\n9.9.9 (Claude Code)", "did not report its version")]
+    [InlineData("claude", "9.9.9", "did not report its version")]
+    [InlineData("claude", "codex-cli 9.9.9", "did not report its version")]
+    [InlineData("codex", "codex-cli 9.9.9 is out\ncodex-cli 1.0.0", "1.0.0 is not one of them")]
+    [InlineData("codex", "9.9.9 (Claude Code)", "did not report its version")]
+    public void TheVersionIsOneWholeLineInTheProviderFormat(string name, string versionOutput, string expected)
+    {
+        SkipOnWindows();
+        using var fake = new FakeCli(name, ClaudeSuccess, versionLine: versionOutput);
+        CliAiProvider provider = name == "claude" ? fake.Claude() : fake.Codex();
+
+        var exception = Assert.Throws<WipException>(() => provider.Prepare(TestContext.Current.CancellationToken));
+
+        Assert.Contains(expected, exception.Message);
+    }
+
+    [Theory]
+    [InlineData("claude", "  9.9.9 (Claude Code)  \r")]
+    [InlineData("codex", "WARNING: something\ncodex-cli 9.9.9")]
+    public void AConfirmedVersionLineIsAccepted(string name, string versionOutput)
+    {
+        SkipOnWindows();
+        using var fake = new FakeCli(name, ClaudeSuccess, versionLine: versionOutput);
+        CliAiProvider provider = name == "claude" ? fake.Claude() : fake.Codex();
+
+        Assert.Equal(FakeVersion, provider.Prepare(TestContext.Current.CancellationToken));
+    }
+
+    /// <summary>The gate runs again right before the prompt goes out, so a CLI updated after an
+    /// earlier Prepare is refused, not sent the prompt.</summary>
+    [Fact]
+    public void GenerateChecksTheVersionAgainRightBeforeTheRun()
+    {
+        SkipOnWindows();
+        using var fake = new FakeCli("claude", ClaudeSuccess);
+        var provider = fake.Claude();
+        provider.Prepare(TestContext.Current.CancellationToken);
+
+        fake.SetVersionLine("10.0.0 (Claude Code)");
+        var exception = Assert.Throws<WipException>(() => provider.Generate("secret prompt", TestContext.Current.CancellationToken));
+
+        Assert.Contains("10.0.0 is not one of them", exception.Message);
+        Assert.False(File.Exists(fake.Record("stdin")), "the prompt must not reach a CLI that changed");
+    }
+
+    /// <summary>The file at the end of the PATH entry's links is what the gate checks and what
+    /// runs, so an updater that points the link elsewhere later does not change it.</summary>
+    [Fact]
+    public void TheLinkTargetThatPassedTheGateIsWhatRuns()
+    {
+        SkipOnWindows();
+        using var fake = new FakeCli("claude", ClaudeSuccess);
+        using var links = new TemporaryDirectory();
+        var other = Path.Combine(links.Path, "other");
+        File.WriteAllText(other, $"#!/bin/sh\n: > '{fake.Record("other-ran")}'\necho '9.9.9 (Claude Code)'\n");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(other, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        var link = Path.Combine(links.Path, "claude");
+        File.CreateSymbolicLink(link, fake.Executable);
+        var provider = new ClaudeCodeProvider(
+            new HashSet<string> { FakeVersion }, fake.Environment,
+            name => name == "claude" ? link : null, _ => false);
+
+        Assert.Equal(fake.Executable, provider.ResolveExecutable());
+        provider.Prepare(TestContext.Current.CancellationToken);
+        File.Delete(link);
+        File.CreateSymbolicLink(link, other);
+
+        Assert.Equal("the answer", provider.Generate("q", TestContext.Current.CancellationToken));
+        Assert.False(File.Exists(fake.Record("other-ran")));
     }
 
     [Fact]
@@ -454,7 +586,8 @@ public class AiCliProviderTests
     {
         SkipOnWindows();
         using var fake = new FakeCli("claude", "");
-        var request = fake.Request(["-c", "(sleep 10 &) ; printf partial"], stdoutMaxBytes: 1000) with
+        var pidFile = fake.Record("leftover-pid");
+        var request = fake.Request(["-c", $"(sleep 10 & echo $! > '{pidFile}') ; printf partial"], stdoutMaxBytes: 1000) with
         {
             PipeDrainGrace = TimeSpan.FromMilliseconds(300),
         };
@@ -462,20 +595,105 @@ public class AiCliProviderTests
         var started = DateTime.UtcNow;
         var exception = Assert.Throws<WipException>(() => CliProcessRunner.Run(request, TestContext.Current.CancellationToken));
 
-        Assert.Contains("left its output open", exception.Message);
+        Assert.Contains("left its input or output open", exception.Message);
         Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(8));
+        AssertStopped(int.Parse(File.ReadAllText(pidFile).Trim(), System.Globalization.CultureInfo.InvariantCulture));
     }
 
+    /// <summary>A descendant that inherited stdin and never reads it cannot block the prompt write
+    /// past the drain grace, and it is stopped with the run.</summary>
     [Fact]
-    public void AWorkingDirectoryInsideARepositoryIsRefused()
+    public void AChildThatHoldsStdinWithoutReadingDoesNotBlockTheRun()
+    {
+        SkipOnWindows();
+        using var fake = new FakeCli("claude", "");
+        var pidFile = fake.Record("stdin-holder-pid");
+        var request = fake.Request(
+            // Through fd 3: dash gives a background job /dev/null even for an explicit <&0.
+            ["-c", $"exec 3<&0; sleep 10 <&3 >/dev/null 2>&1 3<&- & echo $! > '{pidFile}'; exit 0"], stdoutMaxBytes: 1000) with
+        {
+            StandardInput = new string('x', 1024 * 1024),
+            PipeDrainGrace = TimeSpan.FromMilliseconds(300),
+        };
+
+        var started = DateTime.UtcNow;
+        var exception = Assert.Throws<WipException>(() => CliProcessRunner.Run(request, TestContext.Current.CancellationToken));
+
+        Assert.Contains("left its input or output open", exception.Message);
+        Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(8));
+        AssertStopped(int.Parse(File.ReadAllText(pidFile).Trim(), System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    [Theory]
+    [InlineData(".git", true)]
+    [InlineData("AGENTS.override.md", false)]
+    [InlineData(".claude", true)]
+    [InlineData(".codex", true)]
+    public void AWorkingDirectoryBelowARepositoryOrInstructionsIsRefused(string marker, bool isDirectory)
     {
         using var root = new TemporaryDirectory();
-        Directory.CreateDirectory(Path.Combine(root.Path, ".git"));
+        var path = Path.Combine(root.Path, marker);
+        if (isDirectory)
+        {
+            Directory.CreateDirectory(path);
+        }
+        else
+        {
+            File.WriteAllText(path, "instructions");
+        }
+
         var inner = Directory.CreateDirectory(Path.Combine(root.Path, "tmp", "wip-ai-x"));
 
-        var exception = Assert.Throws<WipException>(() => CliAiProvider.RequireCleanAncestors(inner));
+        var exception = Assert.Throws<WipException>(() => CliAiProvider.RequireCleanAncestors(inner, home: null));
 
-        Assert.Contains(".git", exception.Message);
+        Assert.Contains(marker, exception.Message);
+    }
+
+    /// <summary>The CLIs' own per-user folders live in the home directory, which is an ancestor
+    /// of the temp folder on Windows; only there are they allowed.</summary>
+    [Fact]
+    public void TheCliSettingsFoldersAreAllowedInTheHomeDirectoryOnly()
+    {
+        using var root = new TemporaryDirectory();
+        Directory.CreateDirectory(Path.Combine(root.Path, ".claude"));
+        Directory.CreateDirectory(Path.Combine(root.Path, ".codex"));
+        var inner = Directory.CreateDirectory(Path.Combine(root.Path, "tmp", "wip-ai-x"));
+
+        CliAiProvider.RequireCleanAncestors(inner, home: root.Path + Path.DirectorySeparatorChar);
+
+        File.WriteAllText(Path.Combine(root.Path, "AGENTS.md"), "instructions");
+        Assert.Throws<WipException>(() => CliAiProvider.RequireCleanAncestors(inner, home: root.Path));
+    }
+
+    /// <summary>Waits briefly for a process to be gone (or a zombie nobody has reaped yet).</summary>
+    private static void AssertStopped(int pid)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(3);
+        while (DateTime.UtcNow < deadline)
+        {
+            var stat = $"/proc/{pid}/stat";
+            if (!File.Exists(stat))
+            {
+                return;
+            }
+
+            try
+            {
+                var text = File.ReadAllText(stat);
+                if (text[(text.LastIndexOf(')') + 2)..].StartsWith('Z'))
+                {
+                    return;
+                }
+            }
+            catch (IOException)
+            {
+                return;
+            }
+
+            Thread.Sleep(50);
+        }
+
+        Assert.Fail($"process {pid} is still running");
     }
 
     internal static void SkipOnWindows() =>
@@ -500,12 +718,14 @@ public class AiCliProviderTests
         private readonly Dictionary<string, string> environment;
 
         internal FakeCli(string name, string output, int exitCode = 0, string extraBody = "",
-            string versionLine = FakeVersion + " (fake)")
+            string? versionLine = null)
         {
             RecordDirectory = Directory.CreateDirectory(System.IO.Path.Combine(root.Path, "record")).FullName;
             var bin = Directory.CreateDirectory(System.IO.Path.Combine(root.Path, "bin")).FullName;
             var outputFile = System.IO.Path.Combine(root.Path, "output");
             File.WriteAllText(outputFile, output);
+            versionFile = System.IO.Path.Combine(root.Path, "version");
+            SetVersionLine(versionLine ?? (name == "codex" ? $"codex-cli {FakeVersion}" : $"{FakeVersion} (Claude Code)"));
             Executable = System.IO.Path.Combine(bin, name);
             var record = RecordDirectory;
             File.WriteAllText(Executable, $$"""
@@ -513,7 +733,7 @@ public class AiCliProviderTests
                 rec='{{record}}'
                 if [ "$1" = "--version" ]; then
                   : > "$rec/version-ran"
-                  printf '%s\n' '{{versionLine}}'
+                  cat '{{versionFile}}'
                   exit 0
                 fi
                 for a in "$@"; do printf '%s\0' "$a"; done > "$rec/argv"
@@ -542,8 +762,13 @@ public class AiCliProviderTests
             };
         }
 
+        private readonly string versionFile;
+
         internal string Executable { get; }
         internal string RecordDirectory { get; }
+
+        /// <summary>What <c>--version</c> prints from now on, as an updater would change it.</summary>
+        internal void SetVersionLine(string text) => File.WriteAllText(versionFile, text + "\n");
 
         internal string? Environment(string name) => environment.GetValueOrDefault(name);
 

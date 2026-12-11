@@ -18,6 +18,16 @@ public class AiEnvironmentVariableCollection
 [Collection(AiEnvironmentVariableCollection.Name)]
 public class WipAiTests
 {
+    /// <summary>The generator wraps the CLI providers as well as the server, so the message names
+    /// neither.</summary>
+    [Fact]
+    public void AnIncompleteMarkdownBlockIsReportedForAnyProvider()
+    {
+        var exception = Assert.Throws<ConfigException>(() => WipAiGenerator.ExtractYaml("```yaml\nversion: 1"));
+
+        Assert.Equal("The AI provider returned an incomplete Markdown block", exception.Message);
+    }
+
     [Fact]
     public void AnalyzerCollectsOnlyAllowListedFilesAndBoundsInput()
     {

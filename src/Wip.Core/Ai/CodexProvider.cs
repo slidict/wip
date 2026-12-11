@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Wip.Ai;
 
@@ -20,7 +21,7 @@ namespace Wip.Ai;
 /// can only discard an answer after a tool ran, never stop it running.
 /// </para>
 /// </remarks>
-public sealed class CodexProvider : CliAiProvider
+public sealed partial class CodexProvider : CliAiProvider
 {
     internal const long MaxLineBytes = 2 * 1024 * 1024;
 
@@ -40,8 +41,9 @@ public sealed class CodexProvider : CliAiProvider
         "--disable", "request_permissions_tool", "-",
     ];
 
-    /// <summary>Item types that are the model's own output. Every other item is a tool or an
-    /// action (commands, file changes, MCP calls, web search, plans) and fails the run.</summary>
+    /// <summary>Item types that are the model's own output. An <c>error</c> item fails the run as
+    /// an error; every other item is a tool or an action (commands, file changes, MCP calls, web
+    /// search, plans) and fails it as tool use.</summary>
     private static readonly HashSet<string> MessageItems = new(StringComparer.Ordinal) { "agent_message", "reasoning" };
 
     public CodexProvider(
@@ -60,10 +62,13 @@ public sealed class CodexProvider : CliAiProvider
     public override IReadOnlyList<string> Arguments => Argv;
     protected override string ExecutableName => "codex";
     protected override IReadOnlySet<string> DefaultConfirmedVersions => Confirmed;
-    protected override IReadOnlyList<string> ProviderEnvironment { get; } = ["CODEX_HOME"];
+    protected override IReadOnlyList<string> ProviderEnvironment { get; } = ["CODEX_HOME", "CODEX_CA_CERTIFICATE"];
     protected override long? StdoutMaxLineBytes => MaxLineBytes;
+    protected override Regex VersionLine => VersionLinePattern();
 
-    protected internal override IReadOnlyList<string> ManagedConfigurationPaths
+    /// <summary>The system configuration folder (managed configuration and requirements), and on
+    /// macOS also the managed-preferences file an MDM profile installs.</summary>
+    protected internal override IReadOnlyList<string> ManagedConfigurationSources
     {
         get
         {
@@ -72,7 +77,9 @@ public sealed class CodexProvider : CliAiProvider
                 return [Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "codex")];
             }
 
-            return ["/etc/codex"];
+            return OperatingSystem.IsMacOS()
+                ? ["/etc/codex", "/Library/Managed Preferences/com.openai.codex.plist"]
+                : ["/etc/codex"];
         }
     }
 
@@ -143,6 +150,9 @@ public sealed class CodexProvider : CliAiProvider
             : answer;
     }
 
+    [GeneratedRegex(@"^codex-cli (?<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$")]
+    private static partial Regex VersionLinePattern();
+
     private static JsonDocument ParseLine(string line)
     {
         try
@@ -155,7 +165,8 @@ public sealed class CodexProvider : CliAiProvider
         }
     }
 
-    /// <summary>Fails on a tool item; returns an agent message's text, or null for reasoning.</summary>
+    /// <summary>Fails on an error or tool item; returns an agent message's text, or null for
+    /// reasoning.</summary>
     private static string? CheckItem(JsonElement root)
     {
         if (!root.TryGetProperty("item", out var item) || item.ValueKind != JsonValueKind.Object ||
@@ -165,6 +176,15 @@ public sealed class CodexProvider : CliAiProvider
         }
 
         var kind = itemType.GetString()!;
+        if (kind == "error")
+        {
+            // Codex's own error item (a configuration or model warning, for example): an error,
+            // not a tool call, but still not a clean answer.
+            throw new WipException(
+                "Codex reported an error during its turn; wip discarded the answer. Check that `codex` " +
+                "works on its own.");
+        }
+
         if (!MessageItems.Contains(kind))
         {
             throw new WipException("Codex tried to use a tool; wip discarded the answer");

@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using Microsoft.Win32;
 using Wip.Execution;
 
 namespace Wip.Ai;
@@ -13,15 +14,16 @@ namespace Wip.Ai;
 /// <b>Safety gate.</b> wip runs a CLI only when it has confirmed that the exact version, with
 /// <see cref="Arguments"/>, gives the model no tools at all: no shell, no file access, no web,
 /// no MCP servers, no hooks or plugins. <see cref="Prepare"/> enforces that before any prompt
-/// is sent:
+/// is sent, and <see cref="Generate"/> runs it again right before every run:
 /// </para>
 /// <list type="number">
-///   <item>The executable is a native one found by an absolute PATH search.</item>
-///   <item>No administrator-managed configuration is present (<see cref="ManagedConfigurationPaths"/>):
+///   <item>The executable is found by an absolute PATH search, and its final link target is
+///   what runs, so an updater that moves the link later does not change which file runs.</item>
+///   <item>No administrator-managed configuration is present (<see cref="ManagedConfigurationSources"/>):
 ///   managed settings can add hooks or tools that no command-line flag turns off.</item>
-///   <item><c>--version</c> reports a version in <see cref="ConfirmedVersions"/>. A version
-///   nobody has confirmed is refused, newer ones included, since a release can add a tool or
-///   change what a flag covers.</item>
+///   <item><c>--version</c> prints exactly one version line in the provider's format, and that
+///   version is in <see cref="ConfirmedVersions"/>. A version nobody has confirmed is refused,
+///   newer ones included, since a release can add a tool or change what a flag covers.</item>
 /// </list>
 /// <para>
 /// A version is added to <see cref="ConfirmedVersions"/> in source, together with the record of
@@ -39,9 +41,11 @@ public abstract partial class CliAiProvider : IWipAiProvider
 
     /// <summary>
     /// The environment a CLI gets, by name: where the user's home and per-user configuration
-    /// live, so the CLI finds its own login, and what the OS needs to start a process. Nothing
-    /// else crosses — no API keys, no variables that change the endpoint or model, nothing from
-    /// a project's .env.
+    /// live, so the CLI finds its own login, what the OS needs to start a process, and the
+    /// CA-bundle locations, so a CLI trusts the same certificate authorities it trusts on its
+    /// own (a TLS-inspecting network adds one). A CA bundle only adds trusted roots; it cannot
+    /// change the endpoint, the model or the tools. Nothing else crosses — no API keys, no
+    /// variables that change the endpoint or model, nothing from a project's .env.
     /// </summary>
     private static readonly string[] CommonEnvironment =
     [
@@ -50,16 +54,21 @@ public abstract partial class CliAiProvider : IWipAiProvider
         "DBUS_SESSION_BUS_ADDRESS",
         "USERPROFILE", "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
         "PROGRAMDATA", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "PATHEXT",
+        "SSL_CERT_FILE", "SSL_CERT_DIR",
     ];
 
-    /// <summary>Files whose presence in an ancestor of the working directory would hand the CLI
-    /// a repository or instructions wip did not choose.</summary>
-    private static readonly string[] ContextMarkers = [".git", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"];
+    /// <summary>Files and folders whose presence in an ancestor of the working directory would
+    /// hand the CLI a repository, instructions or project settings wip did not choose.</summary>
+    private static readonly string[] ContextMarkers =
+        [".git", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", ".claude", ".codex"];
+
+    /// <summary>Markers that are also each CLI's per-user configuration folder, so they are
+    /// expected in the user's home directory and refused only in other ancestors.</summary>
+    private static readonly string[] UserConfigurationMarkers = [".claude", ".codex"];
 
     private readonly Func<string, string?> environment;
     private readonly Func<string, string?>? resolveExecutable;
     private string? executablePath;
-    private string? preparedVersion;
 
     protected CliAiProvider(
         IReadOnlySet<string>? confirmedVersions,
@@ -70,7 +79,7 @@ public abstract partial class CliAiProvider : IWipAiProvider
         ConfirmedVersions = confirmedVersions ?? DefaultConfirmedVersions;
         this.environment = environment ?? Environment.GetEnvironmentVariable;
         this.resolveExecutable = resolveExecutable;
-        ConfigurationExists = configurationExists ?? (path => File.Exists(path) || Directory.Exists(path));
+        ConfigurationExists = configurationExists ?? ManagedSourceExists;
     }
 
     public abstract AiProviderKind Kind { get; }
@@ -96,12 +105,19 @@ public abstract partial class CliAiProvider : IWipAiProvider
 
     protected abstract IReadOnlySet<string> DefaultConfirmedVersions { get; }
 
-    /// <summary>Variables this CLI needs beyond <see cref="CommonEnvironment"/> to find its login.</summary>
+    /// <summary>Variables this CLI needs beyond <see cref="CommonEnvironment"/> to find its login
+    /// and its CA bundle.</summary>
     protected abstract IReadOnlyList<string> ProviderEnvironment { get; }
 
-    /// <summary>Where administrator-managed configuration lives on this OS. Any of them existing
-    /// makes <see cref="Prepare"/> refuse.</summary>
-    protected internal abstract IReadOnlyList<string> ManagedConfigurationPaths { get; }
+    /// <summary>Where administrator-managed configuration lives on this OS: files and folders,
+    /// and on Windows registry keys written as <c>HKLM\...</c> or <c>HKCU\...</c>. Any of them
+    /// existing makes <see cref="Prepare"/> refuse. Policies a vendor's server delivers at run
+    /// time are not visible here.</summary>
+    protected internal abstract IReadOnlyList<string> ManagedConfigurationSources { get; }
+
+    /// <summary>The whole line <c>--version</c> prints, with the version in a group named
+    /// <c>version</c>.</summary>
+    protected abstract Regex VersionLine { get; }
 
     private Func<string, bool> ConfigurationExists { get; }
 
@@ -136,7 +152,27 @@ public abstract partial class CliAiProvider : IWipAiProvider
 
         var resolver = new CommandResolver(
             [SearchName], $"{DisplayName} CLI ({SearchName})", InstallHint, resolveExecutable);
-        var path = resolver.Resolve();
+        var found = resolver.Resolve();
+        string path;
+        try
+        {
+            // The file at the end of the links, not the link: an updater that points the link
+            // at another version later does not change which file the gate checked and runs.
+            path = File.ResolveLinkTarget(found, returnFinalTarget: true)?.FullName ?? found;
+        }
+        catch (IOException exception)
+        {
+            throw new WipException(
+                $"{DisplayName} CLI was found at '{found}' but its link does not lead to a file. Reinstall it.",
+                exception);
+        }
+
+        if (!File.Exists(path))
+        {
+            throw new WipException(
+                $"{DisplayName} CLI was found at '{found}' but its link does not lead to a file. Reinstall it.");
+        }
+
         if (!OperatingSystem.IsWindows() &&
             (File.GetUnixFileMode(path) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) == 0)
         {
@@ -148,8 +184,12 @@ public abstract partial class CliAiProvider : IWipAiProvider
     }
 
     private string InstallHint =>
-        $"Install the native {DisplayName} CLI so that `{SearchName}` is on PATH, sign in with " +
+        $"Install the {DisplayName} CLI so that `{SearchName}` is on PATH, sign in with " +
         $"`{LoginCommand}`, then run `wip doctor --ai-provider {AiProviderSelection.NameOf(Kind)}`.";
+
+    /// <summary>The first administrator-managed configuration source that exists, or null.
+    /// Starts no process, so <c>wip doctor</c> uses it too.</summary>
+    public string? FindManagedConfiguration() => ManagedConfigurationSources.FirstOrDefault(ConfigurationExists);
 
     /// <summary>
     /// Runs every check that does not send data: the executable, managed configuration, and the
@@ -159,15 +199,12 @@ public abstract partial class CliAiProvider : IWipAiProvider
     public string Prepare(CancellationToken cancellationToken = default)
     {
         var path = ResolveExecutable();
-        foreach (var managed in ManagedConfigurationPaths)
+        if (FindManagedConfiguration() is { } managed)
         {
-            if (ConfigurationExists(managed))
-            {
-                throw new WipException(
-                    $"{DisplayName} has administrator-managed configuration at '{managed}', which can add " +
-                    $"hooks or tools that wip cannot turn off. wip does not run the " +
-                    $"{AiProviderSelection.NameOf(Kind)} provider while it is present.");
-            }
+            throw new WipException(
+                $"{DisplayName} has administrator-managed configuration at '{managed}', which can add " +
+                $"hooks or tools that wip cannot turn off. wip does not run the " +
+                $"{AiProviderSelection.NameOf(Kind)} provider while it is present.");
         }
 
         var version = ReadVersion(path, cancellationToken);
@@ -183,27 +220,28 @@ public abstract partial class CliAiProvider : IWipAiProvider
                 $"openai-compatible provider instead.");
         }
 
-        return preparedVersion = version;
+        return version;
     }
 
     public string Generate(string prompt, CancellationToken cancellationToken = default)
     {
-        // A direct Generate call cannot skip the gate: it runs Prepare unless that already passed.
-        if (preparedVersion is null)
-        {
-            Prepare(cancellationToken);
-        }
-
-        var path = executablePath!;
-
         if (Encoding.UTF8.GetByteCount(prompt) > PromptMaxBytes)
         {
             throw new WipException(
                 $"The request for {DisplayName} is larger than the {PromptMaxBytes}-byte limit; nothing was sent");
         }
 
+        // The gate runs again right before the prompt goes out, even after an earlier Prepare:
+        // minutes can pass while the user types, and the file can be replaced in that time.
+        Prepare(cancellationToken);
+        var path = executablePath!;
+
         var result = RunInCleanDirectory(path, Arguments, prompt, RequestTimeout, StdoutMaxBytes,
             StdoutMaxLineBytes, cancellationToken);
+
+        // A Ctrl-C reaches the CLI too, and it can exit before wip sees the cancellation; that
+        // is an interruption, not a failed run.
+        cancellationToken.ThrowIfCancellationRequested();
         if (result.ExitCode != 0)
         {
             throw new WipException(FailureMessage(result));
@@ -255,15 +293,23 @@ public abstract partial class CliAiProvider : IWipAiProvider
             throw new WipException($"{DisplayName} CLI did not report its version: {exception.Message}", exception);
         }
 
-        var match = VersionPattern().Match(result.Stdout);
-        if (result.ExitCode != 0 || !match.Success)
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Only a whole line in the provider's own format counts, and only when there is exactly
+        // one: an update notice or a warning that mentions another version must not decide.
+        var versions = result.Stdout.Split('\n')
+            .Select(line => VersionLine.Match(line.Trim()))
+            .Where(match => match.Success)
+            .Select(match => match.Groups["version"].Value)
+            .ToList();
+        if (result.ExitCode != 0 || versions.Count != 1)
         {
             throw new WipException(
                 $"{DisplayName} CLI did not report its version (`{SearchName} --version`), so wip cannot " +
                 "check that it is a confirmed version");
         }
 
-        return match.Value;
+        return versions[0];
     }
 
     /// <summary>
@@ -277,7 +323,7 @@ public abstract partial class CliAiProvider : IWipAiProvider
         var directory = Directory.CreateTempSubdirectory("wip-ai-");
         try
         {
-            RequireCleanAncestors(directory);
+            RequireCleanAncestors(directory, environment(OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME"));
             return CliProcessRunner.Run(
                 new CliProcessRequest(path, arguments, input, BuildEnvironment(), directory.FullName, timeout,
                     stdoutMaxBytes, stdoutMaxLineBytes),
@@ -296,12 +342,24 @@ public abstract partial class CliAiProvider : IWipAiProvider
         }
     }
 
-    internal static void RequireCleanAncestors(DirectoryInfo directory)
+    /// <param name="directory">The new working directory.</param>
+    /// <param name="home">The user's home directory, where each CLI keeps its per-user
+    /// configuration folder; <see cref="UserConfigurationMarkers"/> are allowed there.</param>
+    internal static void RequireCleanAncestors(DirectoryInfo directory, string? home)
     {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var homePath = string.IsNullOrEmpty(home) ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(home));
         for (var current = directory.Parent; current is not null; current = current.Parent)
         {
+            var isHome = homePath is not null &&
+                         string.Equals(Path.TrimEndingDirectorySeparator(current.FullName), homePath, comparison);
             foreach (var marker in ContextMarkers)
             {
+                if (isHome && UserConfigurationMarkers.Contains(marker))
+                {
+                    continue;
+                }
+
                 var candidate = Path.Combine(current.FullName, marker);
                 if (File.Exists(candidate) || Directory.Exists(candidate))
                 {
@@ -325,8 +383,35 @@ public abstract partial class CliAiProvider : IWipAiProvider
                $"`{SearchName}` works on its own; if you are not signed in, run `{LoginCommand}`.";
     }
 
-    [GeneratedRegex(@"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")]
-    private static partial Regex VersionPattern();
+    /// <summary>A registry key (<c>HKLM\...</c>, <c>HKCU\...</c>) on Windows; otherwise a file or
+    /// folder. A registry name on another OS never exists.</summary>
+    private static bool ManagedSourceExists(string source)
+    {
+        var hive = source.StartsWith(@"HKLM\", StringComparison.Ordinal) ? "HKLM"
+            : source.StartsWith(@"HKCU\", StringComparison.Ordinal) ? "HKCU"
+            : null;
+        if (hive is null)
+        {
+            return File.Exists(source) || Directory.Exists(source);
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        var root = hive == "HKLM" ? Registry.LocalMachine : Registry.CurrentUser;
+        try
+        {
+            using var key = root.OpenSubKey(source[5..]);
+            return key is not null;
+        }
+        catch (Exception exception) when (exception is System.Security.SecurityException or UnauthorizedAccessException)
+        {
+            // A policy key wip may not read is still a policy the CLI may apply.
+            return true;
+        }
+    }
 
     [GeneratedRegex(@"unknown (option|argument)|unexpected argument|unrecognized (option|argument)",
         RegexOptions.IgnoreCase)]

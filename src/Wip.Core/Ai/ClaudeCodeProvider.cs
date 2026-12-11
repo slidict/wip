@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Wip.Ai;
 
@@ -20,7 +21,7 @@ namespace Wip.Ai;
 /// is present.
 /// </para>
 /// </remarks>
-public sealed class ClaudeCodeProvider : CliAiProvider
+public sealed partial class ClaudeCodeProvider : CliAiProvider
 {
     /// <summary>
     /// No version is confirmed yet: running it with a real sign-in, to see the tool list the
@@ -55,9 +56,15 @@ public sealed class ClaudeCodeProvider : CliAiProvider
     public override IReadOnlyList<string> Arguments => Argv;
     protected override string ExecutableName => "claude";
     protected override IReadOnlySet<string> DefaultConfirmedVersions => Confirmed;
-    protected override IReadOnlyList<string> ProviderEnvironment { get; } = ["CLAUDE_CONFIG_DIR"];
+    protected override IReadOnlyList<string> ProviderEnvironment { get; } = ["CLAUDE_CONFIG_DIR", "NODE_EXTRA_CA_CERTS"];
+    protected override Regex VersionLine => VersionLinePattern();
 
-    protected internal override IReadOnlyList<string> ManagedConfigurationPaths
+    /// <summary>
+    /// The managed-settings folders, plus the other places Claude Code reads managed policy
+    /// from: the Windows policy registry keys, the macOS managed-preferences files (device-level
+    /// and per-user), and, under WSL, the Windows folder through <c>/mnt/c</c>.
+    /// </summary>
+    protected internal override IReadOnlyList<string> ManagedConfigurationSources
     {
         get
         {
@@ -67,12 +74,22 @@ public sealed class ClaudeCodeProvider : CliAiProvider
                 [
                     Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ClaudeCode"),
                     Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "ClaudeCode"),
+                    @"HKLM\SOFTWARE\Policies\ClaudeCode",
+                    @"HKCU\SOFTWARE\Policies\ClaudeCode",
                 ];
             }
 
-            return OperatingSystem.IsMacOS()
-                ? ["/Library/Application Support/ClaudeCode"]
-                : ["/etc/claude-code"];
+            if (OperatingSystem.IsMacOS())
+            {
+                return
+                [
+                    "/Library/Application Support/ClaudeCode",
+                    "/Library/Managed Preferences/com.anthropic.claudecode.plist",
+                    Path.Combine("/Library/Managed Preferences", Environment.UserName, "com.anthropic.claudecode.plist"),
+                ];
+            }
+
+            return ["/etc/claude-code", "/mnt/c/Program Files/ClaudeCode"];
         }
     }
 
@@ -131,6 +148,9 @@ public sealed class ClaudeCodeProvider : CliAiProvider
             return result.GetString()!;
         }
     }
+
+    [GeneratedRegex(@"^(?<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?) \(Claude Code\)$")]
+    private static partial Regex VersionLinePattern();
 
     private static bool IsString(JsonElement element, string name, string expected) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String &&
