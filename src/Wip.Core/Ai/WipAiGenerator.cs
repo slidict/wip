@@ -10,7 +10,12 @@ public sealed class WipAiGenerator
 
     public WipAiGenerator(IWipAiProvider provider) => this.provider = provider;
 
-    public string Generate(string instruction, ProjectSnapshot project, string? existing, string targetPath)
+    public string Generate(
+        string instruction,
+        ProjectSnapshot project,
+        string? existing,
+        string targetPath,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(instruction))
         {
@@ -18,7 +23,7 @@ public sealed class WipAiGenerator
         }
 
         var prompt = BuildPrompt(instruction, project, existing);
-        var candidate = ExtractYaml(provider.Generate(prompt));
+        var candidate = ExtractYaml(provider.Generate(prompt, cancellationToken));
 
         // This is deliberately the same parser and Config validation used during normal startup.
         // Passing the eventual path also makes compose-native validation resolve compose.yml

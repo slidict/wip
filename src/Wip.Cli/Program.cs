@@ -491,17 +491,19 @@ internal static class Program
         };
         var url = AiUrlOption();
         var allowRemoteAi = AllowRemoteAiOption();
+        var aiProvider = AiProviderOption();
         var init = new Command("init", "Create a starter wip.yml (detects an existing compose file)")
         {
             force,
             template,
             ai,
+            aiProvider,
             url,
             allowRemoteAi,
         };
         init.SetAction(parsed => context(parsed).Init(
             parsed.GetValue(force), parsed.GetValue(template), parsed.GetValue(ai), parsed.GetValue(url),
-            parsed.GetValue(allowRemoteAi)));
+            parsed.GetValue(allowRemoteAi), parsed.GetValue(aiProvider)));
         yield return init;
 
         yield return DoctorCommand(context);
@@ -540,14 +542,28 @@ internal static class Program
 
     private static Option<bool> AllowRemoteAiOption() => new("--allow-remote-ai")
     {
-        Description = "Explicitly allow sending data to a non-loopback AI server (including insecure HTTP)",
+        Description = "Explicitly allow sending data to a non-loopback AI server (including insecure HTTP), " +
+            "or to the cloud service behind --ai-provider claude|codex (required on every such run)",
+    };
+
+    private static Option<string?> AiProviderOption() => new(AiProviderSelection.OptionName)
+    {
+        Description = $"AI provider: {string.Join(", ", AiProviderSelection.ValueNames)} " +
+            $"(default: {AiProviderSelection.EnvironmentVariable} or openai-compatible); " +
+            "claude and codex run that vendor's CLI with your existing sign-in and need --allow-remote-ai",
     };
 
     private static Command DoctorCommand(Func<ParseResult, CliContext> context)
     {
         var url = AiUrlOption();
-        var command = new Command("doctor", "Diagnose the development environment") { url };
-        command.SetAction(parsed => context(parsed).Doctor(parsed.GetValue(url)));
+        var aiProvider = new Option<string?>(AiProviderSelection.OptionName)
+        {
+            Description = $"AI provider to check: {string.Join(", ", AiProviderSelection.ValueNames)} " +
+                $"(default: {AiProviderSelection.EnvironmentVariable} or openai-compatible; --url alone checks openai-compatible). " +
+                "For claude and codex only the executable is looked for",
+        };
+        var command = new Command("doctor", "Diagnose the development environment") { url, aiProvider };
+        command.SetAction(parsed => context(parsed).Doctor(parsed.GetValue(url), parsed.GetValue(aiProvider)));
         return command;
     }
 
@@ -560,6 +576,7 @@ internal static class Program
         };
         var url = AiUrlOption();
         var allowRemoteAi = AllowRemoteAiOption();
+        var aiProvider = AiProviderOption();
         var noCache = new Option<bool>("--no-cache")
         {
             Description = "Skip the `wip manual` cache and fetch the wiki manual live for this question",
@@ -571,7 +588,7 @@ internal static class Program
         };
         var command = new Command("help", "Show usage help (add --ai to ask an AI server instead)")
         {
-            ai, url, allowRemoteAi, noCache, question,
+            ai, aiProvider, url, allowRemoteAi, noCache, question,
         };
 
         command.SetAction(parsed =>
@@ -585,6 +602,11 @@ internal static class Program
                 if (parsed.GetValue(allowRemoteAi))
                 {
                     throw new WipException("--allow-remote-ai requires --ai");
+                }
+
+                if (parsed.GetValue(aiProvider) is not null)
+                {
+                    throw new WipException($"{AiProviderSelection.OptionName} requires --ai");
                 }
 
                 if (parsed.GetValue(noCache))
@@ -602,7 +624,7 @@ internal static class Program
 
             return context(parsed).HelpAi(
                 parsed.GetValue(url), parsed.GetValue(question) ?? [],
-                parsed.GetValue(allowRemoteAi), parsed.GetValue(noCache));
+                parsed.GetValue(allowRemoteAi), parsed.GetValue(noCache), parsed.GetValue(aiProvider));
         });
 
         return command;

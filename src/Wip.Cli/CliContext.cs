@@ -136,12 +136,21 @@ internal sealed partial class CliContext
         }
     }
 
+    /// <summary>Builds the CLI provider for <c>--ai-provider claude|codex</c>. Replaced only by
+    /// tests, which point it at a fake executable and a confirmed-version list of their own.</summary>
+    internal Func<AiProviderKind, CliAiProvider> CliAiProviderFactory { get; init; } = CliAiProvider.Create;
+
+    /// <summary>Picks the wiki excerpt for <c>help --ai</c>. Replaced only by tests, so they
+    /// neither read the user's manual cache nor reach the network.</summary>
+    internal Func<string, bool, (string Excerpt, string Source)> ManualResolver { get; init; } = ResolveManual;
+
     internal int Init(
         bool force,
         string? template,
         bool ai = false,
         string? url = null,
-        bool allowRemoteAi = false)
+        bool allowRemoteAi = false,
+        string? aiProvider = null)
     {
         var path = Path.GetFullPath(options.ConfigPath ?? ConfigLoader.Filename);
         if (ai)
@@ -151,7 +160,10 @@ internal sealed partial class CliContext
                 throw new WipException("--template cannot be combined with --ai");
             }
 
-            return InitWithAi(path, url, allowRemoteAi);
+            var kind = AiProviderSelection.Resolve(aiProvider);
+            return kind == AiProviderKind.OpenAiCompatible
+                ? InitWithAi(path, url, allowRemoteAi)
+                : InitWithCli(path, kind, url, allowRemoteAi);
         }
 
         if (url is not null)
@@ -162,6 +174,11 @@ internal sealed partial class CliContext
         if (allowRemoteAi)
         {
             throw new WipException("--allow-remote-ai requires --ai");
+        }
+
+        if (aiProvider is not null)
+        {
+            throw new WipException($"{AiProviderSelection.OptionName} requires --ai");
         }
 
         if (File.Exists(path) && !force)
@@ -175,16 +192,13 @@ internal sealed partial class CliContext
         return 0;
     }
 
-    private static int InitWithAi(string path, string? url, bool allowRemoteAi)
-    {
-        var baseUrl = LocalAiProvider.ResolveBaseUrl(url);
-        var endpoint = LocalAiProvider.ValidateBaseUrl(baseUrl, allowRemoteAi);
-        RequireRemoteApproval(endpoint, allowRemoteAi);
+    /// <summary>What <c>init --ai</c> sends: the analyzer's snapshot and, when it passes the same
+    /// secret screening, the existing wip.yml.</summary>
+    private sealed record InitPayload(
+        ProjectSnapshot Project, string? Existing, string? ExistingToSend, IReadOnlyList<string> Sending);
 
-        // Everything that decides what leaves this machine is settled — and disclosed — before
-        // the first packet: the availability probe and model discovery below already talk to the
-        // endpoint, so announcing afterwards would tell the user where their data went, not
-        // where it is about to go.
+    private static InitPayload CollectInitPayload(string path)
+    {
         var directory = Path.GetDirectoryName(path) ?? Directory.GetCurrentDirectory();
         Log.Info($"analyzing {directory}");
         var project = new ProjectAnalyzer(directory).Analyze();
@@ -208,16 +222,11 @@ internal sealed partial class CliContext
             sending.Add(name);
         }
 
-        AnnounceDestination(endpoint, sending);
-        if (!LocalAiProvider.IsAvailable(baseUrl, allowRemoteAi))
-        {
-            throw new WipException(
-                $"{LocalAiProvider.NotFoundMessage(baseUrl)} Run `wip doctor` to check again.");
-        }
+        return new InitPayload(project, existing, existingToSend, sending);
+    }
 
-        var model = LocalAiProvider.ResolveModel() ?? LocalAiProvider.DiscoverModel(
-            baseUrl, allowInsecureRemoteHttp: allowRemoteAi);
-
+    private static string ReadInitRequest()
+    {
         Console.Error.WriteLine(
             "Describe the development environment wip should run, then press Enter twice " +
             "(once after your text, once more on a blank line) to finish:");
@@ -228,11 +237,12 @@ internal sealed partial class CliContext
             lines.Add(line);
         }
 
-        Log.Info($"sending {sending.Count} selected project files to {model} at {baseUrl}");
-        var candidate = new WipAiGenerator(
-            new LocalAiProvider(baseUrl, model, allowInsecureRemoteHttp: allowRemoteAi)).Generate(
-            string.Join(System.Environment.NewLine, lines), project, existingToSend, path);
+        return string.Join(System.Environment.NewLine, lines);
+    }
 
+    /// <summary>Shows the validated candidate and writes it only on an explicit yes.</summary>
+    private static int ConfirmAndSave(string path, string? existing, string candidate)
+    {
         Console.WriteLine(candidate);
         Console.Error.Write(existing is null
             ? "Save this wip.yml? [y/N] "
@@ -250,16 +260,88 @@ internal sealed partial class CliContext
         return 0;
     }
 
-    internal int HelpAi(
-        string? url, IReadOnlyList<string> question, bool allowRemoteAi = false, bool noCache = false)
+    private static int InitWithAi(string path, string? url, bool allowRemoteAi)
     {
+        var baseUrl = LocalAiProvider.ResolveBaseUrl(url);
+        var endpoint = LocalAiProvider.ValidateBaseUrl(baseUrl, allowRemoteAi);
+        RequireRemoteApproval(endpoint, allowRemoteAi);
+
+        // Everything that decides what leaves this machine is settled — and disclosed — before
+        // the first packet: the availability probe and model discovery below already talk to the
+        // endpoint, so announcing afterwards would tell the user where their data went, not
+        // where it is about to go.
+        var payload = CollectInitPayload(path);
+        AnnounceDestination(EndpointDestination(endpoint), payload.Sending);
+        if (!LocalAiProvider.IsAvailable(baseUrl, allowRemoteAi))
+        {
+            throw new WipException(
+                $"{LocalAiProvider.NotFoundMessage(baseUrl)} Run `wip doctor` to check again.");
+        }
+
+        var model = LocalAiProvider.ResolveModel() ?? LocalAiProvider.DiscoverModel(
+            baseUrl, allowInsecureRemoteHttp: allowRemoteAi);
+
+        var request = ReadInitRequest();
+        Log.Info($"sending {payload.Sending.Count} selected project files to {model} at {baseUrl}");
+        var candidate = new WipAiGenerator(
+            new LocalAiProvider(baseUrl, model, allowInsecureRemoteHttp: allowRemoteAi)).Generate(
+            request, payload.Project, payload.ExistingToSend, path);
+
+        return ConfirmAndSave(path, payload.Existing, candidate);
+    }
+
+    /// <summary>
+    /// <c>init --ai</c> through Claude Code or Codex. The project snapshot and its limits are the
+    /// analyzer's, as for a server; on top of that, an existing wip.yml over the analyzer's
+    /// per-file limit is refused rather than cut short, since a truncated file would come back
+    /// as an "update" missing its tail. The answer goes through the same YAML and Config
+    /// validation, and is written only on an explicit yes.
+    /// </summary>
+    private int InitWithCli(string path, AiProviderKind kind, string? url, bool allowRemoteAi)
+    {
+        var provider = WithCancelKey(token => PrepareCliProvider(kind, url, allowRemoteAi, token));
+        var payload = CollectInitPayload(path);
+        if (payload.ExistingToSend is { Length: > ProjectAnalyzer.MaxFileCharacters })
+        {
+            throw new WipException(
+                $"{Path.GetFileName(path)} is larger than the {ProjectAnalyzer.MaxFileCharacters}-character " +
+                $"limit for sending to {provider.DisplayName}; nothing was sent");
+        }
+
+        AnnounceDestination(provider.ServiceName, payload.Sending);
+        var request = ReadInitRequest();
+        Log.Info($"sending {payload.Sending.Count} selected project files to {provider.DisplayName}");
+        var candidate = WithCancelKey(token =>
+        {
+            var generated = new WipAiGenerator(provider).Generate(
+                request, payload.Project, payload.ExistingToSend, path, token);
+            token.ThrowIfCancellationRequested();
+            return generated;
+        });
+
+        return ConfirmAndSave(path, payload.Existing, candidate);
+    }
+
+    internal int HelpAi(
+        string? url,
+        IReadOnlyList<string> question,
+        bool allowRemoteAi = false,
+        bool noCache = false,
+        string? aiProvider = null)
+    {
+        var kind = AiProviderSelection.Resolve(aiProvider);
+        if (kind != AiProviderKind.OpenAiCompatible)
+        {
+            return HelpAiWithCli(kind, url, question, allowRemoteAi, noCache);
+        }
+
         var baseUrl = LocalAiProvider.ResolveBaseUrl(url);
         var endpoint = LocalAiProvider.ValidateBaseUrl(baseUrl, allowRemoteAi);
         RequireRemoteApproval(endpoint, allowRemoteAi);
 
         // `wip help --ai` sends the question and wip's own help text, never project files — but
         // the destination is still announced before the probe below opens a connection to it.
-        AnnounceDestination(endpoint, []);
+        AnnounceDestination(EndpointDestination(endpoint), []);
         if (!LocalAiProvider.IsAvailable(baseUrl, allowRemoteAi))
         {
             throw new WipException(
@@ -274,7 +356,7 @@ internal sealed partial class CliContext
             throw new WipException("A question is required");
         }
 
-        var (manual, manualSource) = ResolveManual(asked, noCache);
+        var (manual, manualSource) = ManualResolver(asked, noCache);
         Log.Info($"manual: {manualSource}");
         Log.Info($"asking {model} at {baseUrl}");
         var answer = new LocalAiProvider(baseUrl, model, allowInsecureRemoteHttp: allowRemoteAi)
@@ -283,11 +365,90 @@ internal sealed partial class CliContext
         return 0;
     }
 
-    /// <summary>Names the host and transport the prompt is about to cross, and every file that
-    /// travels with it, so the user can stop an unintended destination before it is contacted.</summary>
-    private static void AnnounceDestination(Uri endpoint, IReadOnlyList<string> files)
+    private int HelpAiWithCli(
+        AiProviderKind kind, string? url, IReadOnlyList<string> question, bool allowRemoteAi, bool noCache)
     {
-        Console.Error.WriteLine($"AI destination: {endpoint.Host} ({endpoint.Scheme.ToUpperInvariant()})");
+        var provider = WithCancelKey(token => PrepareCliProvider(kind, url, allowRemoteAi, token));
+        AnnounceDestination(provider.ServiceName, []);
+        var asked = question.Count > 0 ? string.Join(' ', question) : ReadQuestion();
+        if (string.IsNullOrWhiteSpace(asked))
+        {
+            throw new WipException("A question is required");
+        }
+
+        var (manual, manualSource) = ManualResolver(asked, noCache);
+        Log.Info($"manual: {manualSource}");
+        Log.Info($"asking {provider.DisplayName}");
+        var answer = WithCancelKey(token => provider.Generate(HelpAiPrompt(asked, manual), token));
+        Console.WriteLine(answer);
+        return 0;
+    }
+
+    /// <summary>
+    /// The checks a CLI provider passes before anything is sent: no <c>--url</c> (it belongs to
+    /// the server provider), <c>--allow-remote-ai</c> on this very run, since a CLI always sends
+    /// to its vendor's cloud, then <see cref="CliAiProvider.Prepare"/> — executable, managed
+    /// configuration and the confirmed-version gate.
+    /// </summary>
+    private CliAiProvider PrepareCliProvider(
+        AiProviderKind kind, string? url, bool allowRemoteAi, CancellationToken cancellationToken)
+    {
+        var name = AiProviderSelection.NameOf(kind);
+        if (url is not null)
+        {
+            throw new WipException($"--url applies only to the openai-compatible AI provider, not {name}");
+        }
+
+        var provider = CliAiProviderFactory(kind);
+        if (!allowRemoteAi)
+        {
+            throw new WipException(
+                $"Refusing to send data to {provider.ServiceName} without --allow-remote-ai " +
+                $"(the {name} AI provider needs it on every run)");
+        }
+
+        provider.Prepare(cancellationToken);
+        return provider;
+    }
+
+    /// <summary>
+    /// Runs <paramref name="body"/> with Ctrl-C turned into cancellation, so the CLI's process
+    /// tree is stopped and wip exits with 130 instead of dying with a child still running. Only
+    /// the CLI runs are wrapped; reading the user's input keeps the default Ctrl-C.
+    /// </summary>
+    private static T WithCancelKey<T>(Func<CancellationToken, T> body)
+    {
+        using var cancellation = new CancellationTokenSource();
+        ConsoleCancelEventHandler handler = (_, eventArgs) =>
+        {
+            eventArgs.Cancel = true;
+            cancellation.Cancel();
+        };
+
+        Console.CancelKeyPress += handler;
+        try
+        {
+            return body(cancellation.Token);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            Log.Warn("interrupted; nothing was saved");
+            throw new ExitException(130);
+        }
+        finally
+        {
+            Console.CancelKeyPress -= handler;
+        }
+    }
+
+    private static string EndpointDestination(Uri endpoint) =>
+        $"{endpoint.Host} ({endpoint.Scheme.ToUpperInvariant()})";
+
+    /// <summary>Names where the prompt is about to go, and every file that travels with it, so
+    /// the user can stop an unintended destination before it is contacted.</summary>
+    private static void AnnounceDestination(string destination, IReadOnlyList<string> files)
+    {
+        Console.Error.WriteLine($"AI destination: {destination}");
         if (files.Count == 0)
         {
             Console.Error.WriteLine("Files to send: none");
@@ -404,9 +565,21 @@ internal sealed partial class CliContext
         return 0;
     }
 
-    internal int Doctor(string? url = null)
+    internal int Doctor(string? url = null, string? aiProvider = null)
     {
-        var results = new Doctor(Loader, Environment).Call(url);
+        // An explicit --url without an explicit provider keeps its old meaning: check the
+        // OpenAI-compatible server, whatever WIP_AI_PROVIDER says.
+        var kind = aiProvider is null && url is not null
+            ? AiProviderKind.OpenAiCompatible
+            : AiProviderSelection.Resolve(aiProvider);
+        if (kind != AiProviderKind.OpenAiCompatible && url is not null)
+        {
+            throw new WipException(
+                $"--url applies only to the openai-compatible AI provider, not {AiProviderSelection.NameOf(kind)}");
+        }
+
+        var results = new Doctor(Loader, Environment, cliProvider: CliAiProviderFactory)
+            .Call(url, aiProvider: kind);
         foreach (var result in results)
         {
             Console.WriteLine($"[{result.Level.ToString().ToUpperInvariant()}] {result.Message}");
