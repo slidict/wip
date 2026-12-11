@@ -315,12 +315,13 @@ public class WikiTapeTests
         // Model output in the logs must not run as workflow commands.
         Assert.Contains("::stop-commands::%s", workflow);
         Assert.Contains("printf '\\n::%s::\\n' \"$follow_token\"", workflow);
-        foreach (var log in new[] { "prepare_log", "vhs_log" })
-        {
-            Assert.Matches(
-                $@"follow_log ""\${log}""\s+timeout [^\n]*\n[^\n]*> ""\${log}"" 2>&1 \|\| status=\$\?\s+stop_follow",
-                workflow);
-        }
+        Assert.Matches(
+            @"follow_log ""\$prepare_log""\s+timeout [^\n]*\n[^\n]*> ""\$prepare_log"" 2>&1 \|\| status=\$\?\s+stop_follow",
+            workflow);
+        // VHS runs in the background so its start can be watched; its log is streamed until it ends.
+        Assert.Matches(
+            @"follow_log ""\$vhs_log""\s+timeout [^\n]*\n[^\n]*> ""\$vhs_log"" 2>&1 &\n(?:[^\n]*\n)*?\s+wait ""\$pid"" \|\| status=\$\?\n(?:[^\n]*\n)*?\s+stop_follow\n\s+\}",
+            workflow);
         // What the local AI takes' verify and cleanup write is streamed too.
         Assert.Matches(
             @"follow_log ""\$vhs_log"" [^\n]*\n\s+timeout [^\n]*\n[^\n]*llm-take\.sh verify ""\$slug"" >> ""\$vhs_log"" 2>&1 \|\| verify_status=\$\?\s+stop_follow",
@@ -371,25 +372,95 @@ public class WikiTapeTests
     public void RecordingLimitsFitInsideTheJobTimeout()
     {
         var workflow = ReadFile(Path.Combine(TapesDirectory, "..", "..", ".github", "workflows", "record-tapes.yml"));
-        int Seconds(string name)
-        {
-            var match = Regex.Match(workflow, $@"^\s+{name}: '(\d+)'$", RegexOptions.Multiline);
-            Assert.True(match.Success, $"record-tapes.yml sets no {name}");
-            return int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
-        }
-
         var timeout = Regex.Match(workflow, @"^    timeout-minutes: (\d+)$", RegexOptions.Multiline);
         Assert.True(timeout.Success, "record-tapes.yml sets no job timeout");
         // Diagnostics before the budget starts (about 8 minutes), then a local AI take started
-        // just before the budget ends, with the 60 + 20 seconds of kill-after margins.
-        var recording = 8 * 60 + Seconds("RECORD_BUDGET_SECONDS") + Seconds("PREPARE_TIMEOUT_SECONDS")
-            + Seconds("TAKE_TIMEOUT_SECONDS") + Seconds("LLM_VERIFY_TIMEOUT_SECONDS")
-            + Seconds("LLM_CLEANUP_TIMEOUT_SECONDS") + 80;
+        // just before the budget ends, whose VHS hangs at its start on every attempt but the
+        // last, with the 60 + 20 seconds of kill-after margins and 30 per hung start.
+        var recording = 8 * 60 + WorkflowSetting(workflow, "RECORD_BUDGET_SECONDS")
+            + WorkflowSetting(workflow, "PREPARE_TIMEOUT_SECONDS")
+            + WorkflowSetting(workflow, "TAKE_TIMEOUT_SECONDS")
+            + ((WorkflowSetting(workflow, "VHS_START_ATTEMPTS") - 1)
+                * (WorkflowSetting(workflow, "VHS_START_TIMEOUT_SECONDS") + 30))
+            + WorkflowSetting(workflow, "LLM_VERIFY_TIMEOUT_SECONDS")
+            + WorkflowSetting(workflow, "LLM_CLEANUP_TIMEOUT_SECONDS") + 80;
         // At least 20 minutes for checkout, the .NET setup, restore, both publishes, WSLC,
         // the recording tools and the upload.
         Assert.True(
             recording + 20 * 60 <= int.Parse(timeout.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) * 60,
             $"the recording step can run {recording / 60} minutes, too close to the job timeout");
+    }
+
+    /// <summary>
+    /// VHS sometimes never gets its browser going: the log stops after the Set lines until the
+    /// take's limit. Such a take is stopped early and run again, without a new preparation and
+    /// without the failure handling (relay stop, local AI cleanup) that must run once per take.
+    /// </summary>
+    [Fact]
+    public void RecordingWorkflowRetriesATakeWhoseVhsStartHangs()
+    {
+        var workflow = ReadFile(Path.Combine(TapesDirectory, "..", "..", ".github", "workflows", "record-tapes.yml"));
+        var start = WorkflowSetting(workflow, "VHS_START_TIMEOUT_SECONDS");
+        Assert.InRange(start, 60, WorkflowSetting(workflow, "TAKE_TIMEOUT_SECONDS") / 2);
+        Assert.InRange(WorkflowSetting(workflow, "VHS_START_ATTEMPTS"), 2, 3);
+
+        // Only what VHS prints before its browser is up counts as not started; the first tape
+        // command after the settings (Hide in every tape) counts as started.
+        var pattern = Regex.Match(workflow, @"grep -qvE \$'(.+)' ""\$vhs_log""");
+        Assert.True(pattern.Success, "record-tapes.yml does not read the VHS log for a start");
+        var header = new Regex(pattern.Groups[1].Value);
+        foreach (var line in new[] { "File: docs/tapes/wip-help-ai.tape", "Output .gif docs/tapes/wip-help-ai.gif", "Require wip", "Set Shell powershell", "Set TypingSpeed 60ms", "", "Set Padding 20\r" })
+        {
+            Assert.Matches(header, line);
+        }
+
+        foreach (var line in new[] { "Hide ", "Type echo probe", "ttyd.exe processes left: 0" })
+        {
+            Assert.DoesNotMatch(header, line);
+        }
+
+        foreach (var slug in Slugs)
+        {
+            var first = Regex.Match(ReadTape(slug), @"^(?!#|Output |Require |Set |Env )(\S+)", RegexOptions.Multiline);
+            Assert.True(first.Success, $"docs/tapes/{slug}.tape has no command");
+            Assert.DoesNotMatch(header, first.Value);
+        }
+
+        // The retry loop reruns only VHS: preparation, relay stop and local AI cleanup stay
+        // outside it, so cleanup still runs exactly once per take.
+        var loop = Regex.Match(
+            workflow,
+            @"\n\s+run_take_vhs\n\s+while \(\( take_start_hung && attempt < VHS_START_ATTEMPTS \)\); do\n(?<body>(?:[^\n]*\n)*?)\s+done\n");
+        Assert.True(loop.Success, "record-tapes.yml does not rerun a take whose VHS start hung");
+        Assert.Contains("mv \"$vhs_log\" \"$artifact/logs/$slug.vhs.start-hang-$attempt.log\"", loop.Groups["body"].Value);
+        Assert.Contains("run_take_vhs", loop.Groups["body"].Value);
+        Assert.DoesNotContain("prepare.sh", loop.Groups["body"].Value);
+        Assert.DoesNotContain("finish_llm_take", loop.Groups["body"].Value);
+        Assert.DoesNotContain("relay-take.ps1", loop.Groups["body"].Value);
+        var run = Function(workflow, "run_take_vhs");
+        Assert.DoesNotContain("finish_llm_take", run);
+        // The hung VHS, its ttyd and browser are stopped before the next attempt, and what
+        // was left is recorded first.
+        Assert.True(
+            run.IndexOf("left=$(log_take_processes)", StringComparison.Ordinal)
+                < run.IndexOf("stop_take_processes", StringComparison.Ordinal),
+            "run_take_vhs stops the hung take's processes before recording them");
+        Assert.Contains("(( SECONDS - started >= VHS_START_TIMEOUT_SECONDS ))", run);
+        Assert.Contains("failures+=(\"$slug (vhs start hung)\")", workflow);
+    }
+
+    private static int WorkflowSetting(string workflow, string name)
+    {
+        var match = Regex.Match(workflow, $@"^\s+{name}: '(\d+)'$", RegexOptions.Multiline);
+        Assert.True(match.Success, $"record-tapes.yml sets no {name}");
+        return int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static string Function(string workflow, string name)
+    {
+        var match = Regex.Match(workflow, $@"\n(\s+){name}\(\) \{{\n(?:[^\n]*\n)*?\1\}}\n");
+        Assert.True(match.Success, $"record-tapes.yml defines no {name}");
+        return match.Value;
     }
 
     // GIFs are binary assets: their presence is checked above, never their bytes as text.

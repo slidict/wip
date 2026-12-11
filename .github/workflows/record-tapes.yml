@@ -139,13 +139,21 @@ jobs:
           SELECTED_TAPES: ${{ steps.selection.outputs.tapes }}
           # Limits that keep a hung step from using up the 135-minute job, so the failure
           # summary and the artifact upload still run. A take starting before the budget
-          # ends can take up to PREPARE + TAKE + 60 seconds more, and a local AI take also
-          # LLM_VERIFY + LLM_CLEANUP + 20: 1200 + 600 + 300 + 600 + 80 seconds, about 46
-          # minutes. With the 55-minute budget and 8 minutes of diagnostics, this step can
-          # run 109 minutes, which leaves the job's 135 about 26 minutes for the steps
-          # before it (about 3 minutes in recent runs) and the upload.
+          # ends can take up to PREPARE + TAKE + 60 seconds more, (VHS_START_ATTEMPTS - 1)
+          # x (VHS_START_TIMEOUT + 30) for VHS starts that hung, and a local AI take also
+          # LLM_VERIFY + LLM_CLEANUP + 20: 1200 + 600 + 2 x 120 + 300 + 600 + 80 seconds,
+          # about 50 minutes. With the 55-minute budget and 8 minutes of diagnostics, this
+          # step can run 113 minutes, which leaves the job's 135 about 22 minutes for the
+          # steps before it (about 3 minutes in recent runs) and the upload.
           PREPARE_TIMEOUT_SECONDS: '1200'
           TAKE_TIMEOUT_SECONDS: '600'
+          # VHS prints each tape command as it runs it. Its browser sometimes never starts
+          # (the log stops after the Set lines and chrome.exe stays running): a take that
+          # prints no command within VHS_START_TIMEOUT is stopped and run again, up to
+          # VHS_START_ATTEMPTS times. Nothing in the tape has run then, so its preparation
+          # still holds.
+          VHS_START_TIMEOUT_SECONDS: '90'
+          VHS_START_ATTEMPTS: '3'
           LLM_VERIFY_TIMEOUT_SECONDS: '300'
           LLM_CLEANUP_TIMEOUT_SECONDS: '600'
           RECORD_BUDGET_SECONDS: '3300'
@@ -228,6 +236,44 @@ jobs:
             wait "$follow_pid" 2> /dev/null || true
             printf '\n::%s::\n' "$follow_token"
           }
+          # True once the take's VHS log shows a tape command: VHS prints the File, Output,
+          # Require and Set lines before its browser is up, and each command as it runs it.
+          vhs_started() {
+            grep -qvE $'^((File:|Output|Require|Set|Env) .*)?\r?$' "$vhs_log" 2> /dev/null
+          }
+          # Runs the take's VHS into $vhs_log and sets status. A VHS that prints no tape
+          # command within VHS_START_TIMEOUT is stopped with what it started, and
+          # take_start_hung is set: no command of the tape has run, so it can run again.
+          run_take_vhs() {
+            local pid left started=$SECONDS
+            status=0
+            take_start_hung=0
+            follow_log "$vhs_log"
+            timeout --kill-after=30 "$TAKE_TIMEOUT_SECONDS" \
+              vhs "docs/tapes/$slug.tape" > "$vhs_log" 2>&1 &
+            pid=$!
+            while kill -0 "$pid" 2> /dev/null && ! vhs_started; do
+              if (( SECONDS - started >= VHS_START_TIMEOUT_SECONDS )); then
+                left=$(log_take_processes)
+                stop_take_processes
+                kill "$pid" 2> /dev/null || true
+                # A command printed while it was being stopped may have run: not a start hang.
+                if ! vhs_started; then
+                  take_start_hung=1
+                fi
+                printf '\n%s\n' "$left" >> "$vhs_log"
+                break
+              fi
+              sleep 2
+            done
+            wait "$pid" || status=$?
+            if (( take_start_hung )); then
+              (( status != 0 )) || status=124
+              printf '\nStopped: VHS ran no tape command within %s seconds.\n' \
+                "$VHS_START_TIMEOUT_SECONDS" >> "$vhs_log"
+            fi
+            stop_follow
+          }
           artifact="$(cygpath -u "$RUNNER_TEMP")/tapes"
           mkdir -p "$artifact/gifs" "$artifact/logs" C:/wip-demo/docs
 
@@ -302,6 +348,7 @@ jobs:
 
           read -ra slugs <<< "$SELECTED_TAPES"
           failures=()
+          retried=()
           for slug in "${slugs[@]}"; do
             prepare_log="$artifact/logs/$slug.prepare.log"
             vhs_log="$artifact/logs/$slug.vhs.log"
@@ -331,12 +378,18 @@ jobs:
               continue
             fi
             # A take that hangs (VHS once waited two hours for its browser) must not use up
-            # the job: stop it, clear what it left running, and go on to the next take.
-            status=0
-            follow_log "$vhs_log"
-            timeout --kill-after=30 "$TAKE_TIMEOUT_SECONDS" \
-              vhs "docs/tapes/$slug.tape" > "$vhs_log" 2>&1 || status=$?
-            stop_follow
+            # the job: stop it, clear what it left running, and go on to the next take. One
+            # whose VHS hung before its first command runs again; its log is kept beside.
+            attempt=1
+            run_take_vhs
+            while (( take_start_hung && attempt < VHS_START_ATTEMPTS )); do
+              mv "$vhs_log" "$artifact/logs/$slug.vhs.start-hang-$attempt.log"
+              attempt=$(( attempt + 1 ))
+              run_take_vhs
+            done
+            if (( attempt > 1 || take_start_hung )); then
+              retried+=("$slug (VHS start hung in $(( attempt - 1 + take_start_hung )) of $attempt attempts)")
+            fi
             if (( status != 0 )); then
               printf '\n' >> "$vhs_log"
               log_take_processes >> "$vhs_log"
@@ -348,7 +401,9 @@ jobs:
               if [[ $slug == wip-*-ai ]]; then
                 finish_llm_take
               fi
-              if (( status == 124 || status == 137 )); then
+              if (( take_start_hung )); then
+                failures+=("$slug (vhs start hung)")
+              elif (( status == 124 || status == 137 )); then
                 printf '\nStopped: the take exceeded its %s-second limit.\n' \
                   "$TAKE_TIMEOUT_SECONDS" >> "$vhs_log"
                 failures+=("$slug (vhs timed out)")
@@ -407,6 +462,13 @@ jobs:
             fi
           done
 
+          if (( ${#retried[@]} > 0 )); then
+            {
+              printf '### Takes whose VHS start hung\n\n'
+              printf -- '- %s\n' "${retried[@]}"
+              printf '\n'
+            } | tee -a "$GITHUB_STEP_SUMMARY" >&2
+          fi
           if (( ${#failures[@]} > 0 )); then
             {
               printf '### Failed tape recordings\n\n'

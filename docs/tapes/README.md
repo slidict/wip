@@ -58,7 +58,9 @@ fewer than three distinct images (counted by frame hash, so a blinking cursor al
 A hung step fails its take instead of the whole job: preparation stops after
 20 minutes and VHS after 10 (`prepare timed out`, `vhs timed out` in the job
 summary), and takes not started within 55 minutes of the recording start are listed as
-`skipped: budget`. `logs/tools.log` records the VHS, ttyd and browser versions
+`skipped: budget`. A VHS whose browser never starts (its log stops after the `Set`
+lines) is stopped after 90 seconds and the take runs again, up to three times; the
+hung attempts' logs are kept as `logs/<slug>.vhs.start-hang-<n>.log`. `logs/tools.log` records the VHS, ttyd and browser versions
 and whether minimal `cmd` and PowerShell takes finish (`logs/probe-*`).
 An empty `tapes` input records all twenty-five slugs in one job, including the long stop
 and restart takes. Such a run has failed partway (the runner lost its connection, and
