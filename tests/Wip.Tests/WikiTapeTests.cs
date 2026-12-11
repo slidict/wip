@@ -198,11 +198,13 @@ public class WikiTapeTests
         var llm = Assert.Single(resources.Sandboxes, sandbox => sandbox.Name == "llm");
         Assert.True(networks[llm.Network!].Internal);
         Assert.Equal(["llm-models"], llm.Volumes);
-        Assert.Equal(new SandboxResources("4", 4_000_000_000, "4g", 4L * 1024 * 1024 * 1024), llm.Resources);
+        // A hosted Windows runner has 4 vCPUs. With all four given to llm, a recording run
+        // lost its runner, so llm leaves one to the runner and VHS.
+        Assert.Equal(new SandboxResources("3", 3_000_000_000, "4g", 4L * 1024 * 1024 * 1024), llm.Resources);
 
         // prepare.sh checks the same values in the inspect output.
         var prepare = ReadFile(Path.Combine(TapesDirectory, "prepare.sh"));
-        Assert.Contains("$nano_cpus != 4000000000 || $memory != 4294967296", prepare);
+        Assert.Contains("$nano_cpus != 3000000000 || $memory != 4294967296", prepare);
         // More Ollama threads than the CPU quota stalls generation, so the model's num_thread
         // follows the declared cpus.
         Assert.Matches($"(?m)^llm_threads={llm.Resources!.Cpus}$", prepare);
@@ -253,7 +255,27 @@ public class WikiTapeTests
         Assert.Matches(answer, "use the `wip sandbox stop` command");
         Assert.Matches(answer, "use the `wip sand\nbox stop` command");
         Assert.DoesNotMatch(answer, "wip stop sandbox");
-        Assert.DoesNotMatch(answer, "How do I stop a sandbox but keep its volumes?");
+        // The typed question must not satisfy the check on its own.
+        var question = Regex.Match(ReadTape("wip-help-ai"), @"^Type `(.*\bwip help --ai\b.*)`$", RegexOptions.Multiline);
+        Assert.True(question.Success, "docs/tapes/wip-help-ai.tape types no wip help --ai command");
+        Assert.DoesNotMatch(answer, question.Groups[1].Value);
+    }
+
+    /// <summary>
+    /// When the runner is lost, the workflow never uploads the take logs. It copies them into
+    /// the live job log while they are written, so what happened before stays readable.
+    /// </summary>
+    [Fact]
+    public void RecordingWorkflowStreamsTheTakeLogsToTheJobLog()
+    {
+        var workflow = ReadFile(Path.Combine(TapesDirectory, "..", "..", ".github", "workflows", "record-tapes.yml"));
+        Assert.Contains("tail -n +1 -F \"$1\"", workflow);
+        foreach (var log in new[] { "prepare_log", "vhs_log" })
+        {
+            Assert.Matches(
+                $@"follow_log ""\${log}""\s+timeout [^\n]*\n[^\n]*> ""\${log}"" 2>&1 \|\| status=\$\?\s+stop_follow",
+                workflow);
+        }
     }
 
     [Theory]

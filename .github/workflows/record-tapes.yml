@@ -189,6 +189,19 @@ jobs:
               cp llm-cleanup.log "$artifact/logs/$slug.llm-cleanup.log"
             fi
           }
+          # Copies a take's log into the job log as it is written: the artifact upload never
+          # runs when the runner is lost, but the live job log keeps what came before.
+          follow_log() {
+            printf '== %s: %s\n' "$slug" "${1##*/}"
+            tail -n +1 -F "$1" 2> /dev/null &
+            follow_pid=$!
+          }
+          stop_follow() {
+            # tail polls every second; let it copy the last lines first.
+            sleep 1
+            kill "$follow_pid" 2> /dev/null || true
+            wait "$follow_pid" 2> /dev/null || true
+          }
           artifact="$(cygpath -u "$RUNNER_TEMP")/tapes"
           mkdir -p "$artifact/gifs" "$artifact/logs" C:/wip-demo/docs
 
@@ -273,8 +286,10 @@ jobs:
               continue
             fi
             status=0
+            follow_log "$prepare_log"
             timeout --kill-after=30 "$PREPARE_TIMEOUT_SECONDS" \
               bash docs/tapes/prepare.sh "$slug" > "$prepare_log" 2>&1 || status=$?
+            stop_follow
             if (( status != 0 )); then
               if (( status == 124 || status == 137 )); then
                 printf '\nStopped: preparation exceeded its %s-second limit.\n' \
@@ -292,8 +307,10 @@ jobs:
             # A take that hangs (VHS once waited two hours for its browser) must not use up
             # the job: stop it, clear what it left running, and go on to the next take.
             status=0
+            follow_log "$vhs_log"
             timeout --kill-after=30 "$TAKE_TIMEOUT_SECONDS" \
               vhs "docs/tapes/$slug.tape" > "$vhs_log" 2>&1 || status=$?
+            stop_follow
             if (( status != 0 )); then
               printf '\n' >> "$vhs_log"
               log_take_processes >> "$vhs_log"

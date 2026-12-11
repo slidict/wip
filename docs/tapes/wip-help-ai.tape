@@ -31,7 +31,9 @@ Enter
 Sleep 500ms
 
 # timeout bounds the request; the Wait bounds the take if the prompt never returns.
-Type `timeout --foreground 300 wip help --ai "How do I stop a sandbox but keep its volumes?"`
+# The question names no volumes: asked how to keep them, the model also wrote wrong things
+# about destroy and an option wip does not have.
+Type `timeout --foreground 300 wip help --ai "How do I stop a sandbox?"`
 Enter
 Wait+Line@330s /^container\$\s*$/
 # The manual's answer: wip sandbox stop keeps the container and its mounts. A take whose

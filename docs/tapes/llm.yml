@@ -3,7 +3,8 @@
 # llm-pull fetches the model through an egress gateway and is removed before llm starts.
 # llm runs Ollama and wip on an internal network only, with CPU and memory limits.
 # prepare.sh matches the model's num_thread to cpus: more threads than the quota allows
-# stall generation.
+# stall generation. cpus stays below the 4 vCPUs of a hosted Windows runner, so the
+# runner keeps one for itself and VHS: with all four, a recording run lost its runner.
 version: 1
 resource_namespace: wip-tapes
 
@@ -48,5 +49,5 @@ sandboxes:
     network: llm-internal
     volumes: [llm-models]
     resources:
-      cpus: '4'
+      cpus: '3'
       memory: 4g

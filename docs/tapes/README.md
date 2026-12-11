@@ -247,23 +247,28 @@ builds `wip-tapes-llm:latest` from `llm.Dockerfile` and the Linux wip in `linux-
 
 1. creates `llm-pull` on `llm-egress`, a network whose egress gateway reaches the internet
    but rejects the LAN, the host and other private destinations, checks that the sandboxes
-   see at least four CPUs, and pulls `qwen2.5:3b` into the persistent `llm-models` volume
+   see at least three CPUs, and pulls `qwen2.5:3b` into the persistent `llm-models` volume
    (`ollama pull`, at most 15 minutes);
 2. creates `qwen2.5:3b-demo` from it with `ollama create`: the same weights with
    temperature 0, so every run gives the same answer, an 8192-token context (help --ai
-   sends about 3600 tokens), and `num_thread 4`, matching `cpus`. Ollama otherwise starts a
+   sends about 3500 tokens), and `num_thread 3`, matching `cpus`. Ollama otherwise starts a
    thread per CPU it sees, and with more threads than the quota allows, generation stalled
    (measured: 38 tokens in four minutes, against a complete answer in under a minute);
 3. runs `wip manual` with `XDG_DATA_HOME` on the volume (`/models/data`, set in the image),
    so `llm` reads the manual offline;
 4. destroys `llm-pull`, so nothing that can reach the internet runs during the take;
-5. creates `llm` on the internal network `llm-internal` with `cpus: '4'` and `memory: 4g`,
+5. creates `llm` on the internal network `llm-internal` with `cpus: '3'` and `memory: 4g`,
    waits up to two minutes for `ollama serve` (the image's command) to answer, and checks
    that `ollama list` shows the model and the manual is on the volume;
 6. logs three checks and stops if one fails: Ollama answers on loopback, `curl` from `llm`
    to `https://registry.ollama.ai/v2/` and to `http://1.1.1.1/` fails with a network error,
-   and `wslc inspect` shows `NanoCpus` 4000000000 and `Memory` 4294967296;
-7. loads the model with one short prompt, so the visible request does not include loading it.
+   and `wslc inspect` shows `NanoCpus` 3000000000 and `Memory` 4294967296;
+7. loads the model with one short prompt, so the visible request does not include loading it,
+   and logs Ollama's load and prompt times.
+
+`cpus` is 3 because a hosted Windows runner has 4 vCPUs: a run that gave all four to `llm`
+lost its runner. On a 3-core local test, the help request took about 53 seconds (48 to read
+the prompt, 5 to answer) and the init request about 10, against the 330-second `Wait`.
 
 Ollama listens on `127.0.0.1:11434` only, and wip inside the same container reaches it at
 `http://localhost:11434/v1`, so the API never leaves the container. Each take opens
@@ -271,9 +276,10 @@ Ollama listens on `127.0.0.1:11434` only, and wip inside the same container reac
 `WIP_AI_MODEL`, and runs the wip command under `timeout --foreground 300` (`--foreground`
 lets `wip init --ai` read the typed request). VHS `Wait` lines bound each pause, so a request
 that never finishes fails the take instead of hanging it. `wip help --ai` prints
-`manual: cached` and answers from the manual pages it selects. The help take fails unless
-the answer names `wip sandbox stop`, which the manual gives for stopping a sandbox while
-keeping its mounts, so a wrong answer is not committed. The init take describes
+`manual: cached` and answers from the manual pages it selects. The help take asks "How do I
+stop a sandbox?" and fails unless the answer names `wip sandbox stop`, which the manual gives
+for stopping a sandbox while keeping its container and mounts, so a wrong answer is not
+committed. Asked how to keep volumes, the model also wrote wrong things about `destroy`. The init take describes
 `/work/demo-app`, a small Node.js project in the image, with a precise request: looser ones
 made the model write `sync:` blocks that wip rejects, and `wip init --ai` then exits with
 an error before asking to save. It waits for the save question on the whole screen, so a
@@ -286,6 +292,9 @@ and appends the result to `llm-cleanup.log` (`cleanup: complete` or `cleanup: in
 The workflow runs verify after a successful take and cleanup after every local AI take,
 even when preparation or VHS failed, and adds `llm-cleanup.log` to the artifact's `logs/`.
 Preparation also runs cleanup first while `.llm-take` shows an earlier take was not cleaned up.
+The workflow copies each take's preparation and VHS logs into the job log as they are
+written, so the live job log keeps the progress even if the runner is lost before the
+artifact upload.
 
 The sync take uses PowerShell `Start-Job` with absolute file paths because jobs
 use a separate working directory. A hidden readiness marker confirms startup

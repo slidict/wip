@@ -8,11 +8,11 @@ slug=${1:?Usage: bash docs/tapes/prepare.sh SLUG}
 slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch wip-sandbox-relay wip-help-ai wip-init-ai)
 # The local AI takes pull llm_model and ask llm_demo_model, the same weights with
 # temperature 0 (the same answer on every run), an 8192-token context (help --ai sends
-# about 3600 tokens with the manual) and llm_threads threads, the llm sandbox's cpus.
+# about 3500 tokens with the manual) and llm_threads threads, the llm sandbox's cpus.
 # Their tapes export llm_demo_model as WIP_AI_MODEL.
 llm_model=qwen2.5:3b
 llm_demo_model=qwen2.5:3b-demo
-llm_threads=4
+llm_threads=3
 if [[ $slug == --list ]]; then
   printf '%s\n' "${slugs[@]}"
   exit 0
@@ -96,7 +96,7 @@ if [[ $slug == wip-*-ai ]]; then
   # the only sandbox that can reach the internet.
   timeout 600 wip sandbox create llm-pull
   wait_for_ollama llm-pull 120
-  # llm declares cpus: '4', which the backend refuses on a machine with fewer.
+  # llm declares cpus: '3', which the backend refuses on a machine with fewer.
   cpu_count=$(timeout 60 wip sandbox exec --timeout 30 llm-pull -- nproc | tr -d '\r')
   echo "check: the sandboxes see ${cpu_count} CPUs"
   if (( cpu_count < llm_threads )); then
@@ -147,12 +147,20 @@ if [[ $slug == wip-*-ai ]]; then
   nano_cpus=$(grep -o '"NanoCpus": *[0-9]*' <<< "$inspect" | grep -o '[0-9]*$' | head -n 1 || true)
   memory=$(grep -o '"Memory": *[0-9]*' <<< "$inspect" | grep -o '[0-9]*$' | head -n 1 || true)
   echo "check: inspect of llm shows NanoCpus=${nano_cpus:-none} Memory=${memory:-none}"
-  if [[ $nano_cpus != 4000000000 || $memory != 4294967296 ]]; then
-    echo 'check failed: llm must show cpus 4 (4000000000) and memory 4g (4294967296)' >&2
+  if [[ $nano_cpus != 3000000000 || $memory != 4294967296 ]]; then
+    echo 'check failed: llm must show cpus 3 (3000000000) and memory 4g (4294967296)' >&2
     exit 1
   fi
-  # Load the model now, so the visible request does not include loading it.
-  timeout 360 wip sandbox exec --timeout 300 llm -- ollama run "$llm_demo_model" 'Reply with OK.' > /dev/null
+  # Load the model now, so the visible request does not include loading it. --verbose
+  # logs the load and prompt times, which tell how fast this machine runs the model.
+  # ollama run reads a stdin that is not a terminal into the prompt, so give it none.
+  if ! load_log=$(timeout 360 wip sandbox exec --timeout 300 llm -- \
+    ollama run --verbose "$llm_demo_model" 'Reply with OK.' < /dev/null 2>&1); then
+    printf '%s\n' "$load_log" >&2
+    exit 1
+  fi
+  grep -E 'duration|rate' <<< "$load_log" | tr -d '\r' || true
+  echo "check: llm loaded $llm_demo_model"
   exit 0
 fi
 mkdir -p context/payload source
