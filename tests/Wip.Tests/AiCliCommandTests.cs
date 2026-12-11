@@ -255,6 +255,92 @@ public class AiCliCommandTests
     }
 
     [Fact]
+    public void DoctorWarnsAboutManagedConfigurationWithoutStartingTheCli()
+    {
+        SkipOnWindows();
+        using var fake = new FakeCli("claude", ClaudeSuccess);
+        using var project = new TemporaryDirectory();
+        var provider = new ClaudeCodeProvider(
+            new HashSet<string> { FakeVersion }, fake.Environment, fake.Resolve, _ => true);
+
+        var result = AiResult(DoctorFor(project, _ => provider).Call(aiProvider: AiProviderKind.Claude));
+
+        Assert.Equal(Doctor.Level.Warn, result.Level);
+        Assert.Contains("administrator-managed configuration", result.Message);
+        Assert.False(File.Exists(fake.Record("version-ran")));
+    }
+
+    /// <summary>An unknown WIP_AI_PROVIDER is one warning; every other check still runs.</summary>
+    [Fact]
+    public void DoctorReportsAnUnknownEnvironmentProviderAndRunsTheOtherChecks()
+    {
+        var context = new CliContext(new CliOptions(null, null, false, null, false))
+        {
+            AiProviderFromEnvironment = () => "Claude",
+            CliAiProviderFactory = _ => throw new InvalidOperationException("no CLI check expected"),
+        };
+
+        var (_, stdout, _) = Capture(() => context.Doctor());
+
+        Assert.Contains("[WARN] Unknown AI provider 'Claude' from WIP_AI_PROVIDER", stdout);
+        Assert.Contains("Git", stdout);
+        Assert.Contains("Architecture", stdout);
+    }
+
+    [Fact]
+    public void DoctorStillRefusesAnUnknownProviderOption()
+    {
+        var context = new CliContext(new CliOptions(null, null, false, null, false));
+
+        var exception = Assert.Throws<WipException>(() => context.Doctor(null, "gemini"));
+
+        Assert.Contains("Unknown AI provider", exception.Message);
+    }
+
+    /// <summary>One rule for help, init and doctor: an explicit --url without --ai-provider
+    /// selects the openai-compatible server whatever WIP_AI_PROVIDER says.</summary>
+    [Fact]
+    public void UrlWithoutAProviderSelectsTheServerWhateverTheEnvironmentSays()
+    {
+        var context = new CliContext(new CliOptions(null, null, false, null, false))
+        {
+            AiProviderFromEnvironment = () => "claude",
+            CliAiProviderFactory = _ => throw new InvalidOperationException("the CLI provider must not be used"),
+        };
+
+        var help = Assert.Throws<WipException>(() => Capture(() => context.HelpAi("http://localhost:1", ["q"])));
+        Assert.DoesNotContain("--url applies only", help.Message);
+        Assert.Contains("localhost:1", help.Message);
+
+        var (_, stdout, _) = Capture(() => context.Doctor("http://localhost:1"));
+        Assert.Contains("localhost:1", stdout);
+    }
+
+    /// <summary>Ctrl-C reaches the CLI too; if it exits first, its failure still means 130.</summary>
+    [Fact]
+    public void AFailureAfterCtrlCExitsWith130()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        var exit = Assert.Throws<ExitException>(() => Capture(() => CliContext.ExitOnInterrupt<int>(
+            cancellation, _ => throw new WipException("Claude Code exited with code 130 without an answer"))));
+
+        Assert.Equal(130, exit.Code);
+    }
+
+    [Fact]
+    public void AFailureWithoutCtrlCIsReportedAsItIs()
+    {
+        using var cancellation = new CancellationTokenSource();
+
+        var exception = Assert.Throws<WipException>(() => CliContext.ExitOnInterrupt<int>(
+            cancellation, _ => throw new WipException("exited with code 1")));
+
+        Assert.Equal("exited with code 1", exception.Message);
+    }
+
+    [Fact]
     public void DoctorRefusesUrlWithACliProvider()
     {
         var context = new CliContext(new CliOptions(null, null, false, null, false));

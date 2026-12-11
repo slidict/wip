@@ -53,10 +53,13 @@ public sealed class Doctor
         this.cliProvider = cliProvider ?? CliAiProvider.Create;
     }
 
+    /// <param name="aiProviderProblem">Why the AI provider could not be selected (an unknown
+    /// <c>WIP_AI_PROVIDER</c>), reported as a warning in place of the AI check.</param>
     public IReadOnlyList<Result> Call(
         string? aiBaseUrl = null,
         bool? englishDisplayLanguage = null,
-        AiProviderKind aiProvider = AiProviderKind.OpenAiCompatible)
+        AiProviderKind aiProvider = AiProviderKind.OpenAiCompatible,
+        string? aiProviderProblem = null)
     {
         var results = new List<Result>
         {
@@ -73,15 +76,20 @@ public sealed class Doctor
             CommandAvailable("git") ? Level.Ok : Level.Warn,
             CommandAvailable("git") ? "Git is available" : "Git is not available to the WSLC build environment"));
 
-        results.Add(aiProvider == AiProviderKind.OpenAiCompatible ? CheckAi(aiBaseUrl) : CheckAiCli(aiProvider));
+        results.Add(
+            aiProviderProblem is not null
+                ? new Result(Level.Warn, $"{aiProviderProblem}. `wip init --ai` and `wip help --ai` will not work until then.")
+                : aiProvider == AiProviderKind.OpenAiCompatible
+                    ? CheckAi(aiBaseUrl)
+                    : CheckAiCli(aiProvider));
 
         return results;
     }
 
     /// <summary>
-    /// For a CLI provider only the executable is looked for: no sign-in or configuration probe,
-    /// and no process is started. Like the server check, the result is never a
-    /// <see cref="Level.Fail"/>.
+    /// For a CLI provider the executable is looked for, and administrator-managed configuration,
+    /// which makes the provider refuse to run: no sign-in probe, and no process is started. Like
+    /// the server check, the result is never a <see cref="Level.Fail"/>.
     /// </summary>
     private Result CheckAiCli(AiProviderKind kind)
     {
@@ -96,6 +104,13 @@ public sealed class Doctor
         {
             return new Result(Level.Warn,
                 $"{string.Join(' ', exception.Message.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))} The {name} AI provider will not work until then.");
+        }
+
+        if (provider.FindManagedConfiguration() is { } managed)
+        {
+            return new Result(Level.Warn,
+                $"{provider.DisplayName} CLI found at '{path}', but administrator-managed configuration is present " +
+                $"at '{managed}', so the {name} AI provider refuses to run.");
         }
 
         if (provider.ConfirmedVersions.Count == 0)

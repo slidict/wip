@@ -144,6 +144,22 @@ internal sealed partial class CliContext
     /// neither read the user's manual cache nor reach the network.</summary>
     internal Func<string, bool, (string Excerpt, string Source)> ManualResolver { get; init; } = ResolveManual;
 
+    /// <summary>Reads <c>WIP_AI_PROVIDER</c>. Replaced only by tests, which must not change the
+    /// process environment that other tests share.</summary>
+    internal Func<string?> AiProviderFromEnvironment { get; init; } =
+        () => System.Environment.GetEnvironmentVariable(AiProviderSelection.EnvironmentVariable);
+
+    /// <summary>
+    /// The provider for <c>init --ai</c>, <c>help --ai</c> and <c>doctor</c>, by one rule: an
+    /// explicit <c>--url</c> without <c>--ai-provider</c> keeps its old meaning and selects the
+    /// openai-compatible server, whatever <c>WIP_AI_PROVIDER</c> says; otherwise
+    /// <see cref="AiProviderSelection"/> decides.
+    /// </summary>
+    private AiProviderKind ResolveAiProvider(string? aiProvider, string? url) =>
+        aiProvider is null && url is not null
+            ? AiProviderKind.OpenAiCompatible
+            : AiProviderSelection.Resolve(aiProvider, AiProviderFromEnvironment());
+
     internal int Init(
         bool force,
         string? template,
@@ -160,7 +176,7 @@ internal sealed partial class CliContext
                 throw new WipException("--template cannot be combined with --ai");
             }
 
-            var kind = AiProviderSelection.Resolve(aiProvider);
+            var kind = ResolveAiProvider(aiProvider, url);
             return kind == AiProviderKind.OpenAiCompatible
                 ? InitWithAi(path, url, allowRemoteAi)
                 : InitWithCli(path, kind, url, allowRemoteAi);
@@ -329,7 +345,7 @@ internal sealed partial class CliContext
         bool noCache = false,
         string? aiProvider = null)
     {
-        var kind = AiProviderSelection.Resolve(aiProvider);
+        var kind = ResolveAiProvider(aiProvider, url);
         if (kind != AiProviderKind.OpenAiCompatible)
         {
             return HelpAiWithCli(kind, url, question, allowRemoteAi, noCache);
@@ -428,16 +444,29 @@ internal sealed partial class CliContext
         Console.CancelKeyPress += handler;
         try
         {
-            return body(cancellation.Token);
-        }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-        {
-            Log.Warn("interrupted; nothing was saved");
-            throw new ExitException(130);
+            return ExitOnInterrupt(cancellation, body);
         }
         finally
         {
             Console.CancelKeyPress -= handler;
+        }
+    }
+
+    /// <summary>
+    /// Turns any failure after a Ctrl-C into exit code 130. Ctrl-C reaches the CLI as well, so it
+    /// can exit first and fail as a plain run error before wip sees the cancellation.
+    /// </summary>
+    internal static T ExitOnInterrupt<T>(CancellationTokenSource cancellation, Func<CancellationToken, T> body)
+    {
+        try
+        {
+            return body(cancellation.Token);
+        }
+        catch (Exception exception) when (exception is OperationCanceledException or WipException &&
+                                          cancellation.IsCancellationRequested)
+        {
+            Log.Warn("interrupted; nothing was saved");
+            throw new ExitException(130);
         }
     }
 
@@ -567,11 +596,19 @@ internal sealed partial class CliContext
 
     internal int Doctor(string? url = null, string? aiProvider = null)
     {
-        // An explicit --url without an explicit provider keeps its old meaning: check the
-        // OpenAI-compatible server, whatever WIP_AI_PROVIDER says.
-        var kind = aiProvider is null && url is not null
-            ? AiProviderKind.OpenAiCompatible
-            : AiProviderSelection.Resolve(aiProvider);
+        // A bad WIP_AI_PROVIDER is reported as one result, not a failure of the whole command:
+        // doctor is where a user goes to find such a problem. A bad --ai-provider stays an error.
+        var kind = AiProviderKind.OpenAiCompatible;
+        string? providerProblem = null;
+        try
+        {
+            kind = ResolveAiProvider(aiProvider, url);
+        }
+        catch (WipException exception) when (aiProvider is null)
+        {
+            providerProblem = exception.Message;
+        }
+
         if (kind != AiProviderKind.OpenAiCompatible && url is not null)
         {
             throw new WipException(
@@ -579,7 +616,7 @@ internal sealed partial class CliContext
         }
 
         var results = new Doctor(Loader, Environment, cliProvider: CliAiProviderFactory)
-            .Call(url, aiProvider: kind);
+            .Call(url, aiProvider: kind, aiProviderProblem: providerProblem);
         foreach (var result in results)
         {
             Console.WriteLine($"[{result.Level.ToString().ToUpperInvariant()}] {result.Message}");
