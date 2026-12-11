@@ -175,6 +175,7 @@ bash docs/tapes/prepare.sh wip-dispatch
 vhs docs/tapes/wip-dispatch.tape
 bash docs/tapes/prepare.sh wip-sandbox-relay
 vhs docs/tapes/wip-sandbox-relay.tape
+powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Verify
 bash docs/tapes/prepare.sh wip-help-ai
 vhs docs/tapes/wip-help-ai.tape
 bash docs/tapes/llm-take.sh verify wip-help-ai; bash docs/tapes/llm-take.sh cleanup
@@ -190,6 +191,9 @@ local loop has no time budget, and the workflow's per-run advice above does not 
 for slug in getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch wip-sandbox-relay wip-help-ai wip-init-ai; do
   bash docs/tapes/prepare.sh "$slug" || break
   vhs "docs/tapes/$slug.tape" || break
+  if [[ $slug == wip-sandbox-relay ]]; then
+    powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Verify || break
+  fi
   if [[ $slug == wip-*-ai ]]; then
     bash docs/tapes/llm-take.sh verify "$slug" || break
   fi
@@ -304,6 +308,9 @@ After the sandbox relay take, stop the hidden stub and relay before destroying
 powershell -NoProfile -ExecutionPolicy Bypass -File docs/tapes/relay-take.ps1 -Stop
 ```
 
+VHS can exit successfully even when the hidden `-Verify` in the tape fails, so the local
+steps above run `relay-take.ps1 -Verify` again after VHS and stop on a nonzero result, as the
+workflow does.
 If setup or report verification failed, `.relay-take.failed` records the reason.
 Verification also fails if a report reached `reports.log` after the take showed it.
 The workflow includes this failure in the take's VHS log and job summary, and adds
