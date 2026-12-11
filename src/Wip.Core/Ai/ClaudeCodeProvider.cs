@@ -95,8 +95,9 @@ public sealed partial class ClaudeCodeProvider : CliAiProvider
 
     /// <summary>
     /// Accepts one JSON object with <c>type=result</c>, <c>subtype=success</c>,
-    /// <c>is_error=false</c>, a non-empty string <c>result</c>, no permission denials and at
-    /// most one turn. Anything else fails, an answer that looks fine included.
+    /// <c>is_error=false</c>, a non-empty string <c>result</c>, <c>num_turns</c> the integer 1
+    /// and <c>permission_denials</c> an empty array. Anything else fails, an answer that looks
+    /// fine included.
     /// </summary>
     internal override string ParseOutput(string stdout)
     {
@@ -137,6 +138,18 @@ public sealed partial class ClaudeCodeProvider : CliAiProvider
                 throw new WipException(
                     $"Claude Code reported an error instead of an answer. Check that `claude` works on its own; " +
                     $"if you are not signed in, run `{LoginCommand}`.");
+            }
+
+            // The fields that show the run used no tool must be there in the expected shape: a
+            // CLI that renames or reshapes them would otherwise skip the checks above silently.
+            if (!root.TryGetProperty("num_turns", out turns) || turns.ValueKind != JsonValueKind.Number ||
+                !turns.TryGetInt32(out var turnCount) || turnCount != 1 ||
+                !root.TryGetProperty("permission_denials", out denials) ||
+                denials.ValueKind != JsonValueKind.Array || denials.GetArrayLength() != 0)
+            {
+                throw new WipException(
+                    "Claude Code returned a result without the one-turn, no-denial record wip checks; " +
+                    "wip discarded the answer");
             }
 
             if (!root.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.String ||

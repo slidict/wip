@@ -372,7 +372,7 @@ public class AiCliCommandTests
         };
 
     private static string ClaudeOutput(string answer) =>
-        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1,\"result\":\"" +
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1,\"permission_denials\":[],\"result\":\"" +
         System.Text.Json.JsonEncodedText.Encode(answer) + "\"}";
 
     private static string CodexOutput(string answer) =>
