@@ -38,6 +38,7 @@ public abstract partial class CliAiProvider : IWipAiProvider
     internal const long VersionOutputMaxBytes = 64 * 1024;
     private static readonly TimeSpan GenerateTimeout = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan VersionTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan InterruptGrace = TimeSpan.FromSeconds(1);
 
     /// <summary>
     /// The environment a CLI gets, by name: where the user's home and per-user configuration
@@ -272,7 +273,7 @@ public abstract partial class CliAiProvider : IWipAiProvider
 
         // A Ctrl-C reaches the CLI too, and it can exit before wip sees the cancellation; that
         // is an interruption, not a failed run.
-        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfInterrupted(result.ExitCode, cancellationToken, InterruptGrace);
         if (result.ExitCode != 0)
         {
             throw new WipException(FailureMessage(result));
@@ -286,6 +287,23 @@ public abstract partial class CliAiProvider : IWipAiProvider
         }
 
         return answer;
+    }
+
+    /// <summary>
+    /// Throws if the run was interrupted. A CLI that a Ctrl-C stopped (exit 130 or 143 on Unix,
+    /// STATUS_CONTROL_C_EXIT on Windows) can return before wip's own Ctrl-C handler has run on
+    /// the thread pool, so for those exit codes wip waits up to <paramref name="grace"/> for the
+    /// cancellation instead of reporting a failed run with a sign-in hint.
+    /// </summary>
+    internal static void ThrowIfInterrupted(int exitCode, CancellationToken cancellationToken, TimeSpan grace)
+    {
+        if (exitCode is 130 or 143 or unchecked((int)0xC000013A) &&
+            cancellationToken.CanBeCanceled && !cancellationToken.IsCancellationRequested)
+        {
+            cancellationToken.WaitHandle.WaitOne(grace);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
     /// <summary>A per-line limit for JSONL output, or null when the output is one document.</summary>
@@ -324,7 +342,7 @@ public abstract partial class CliAiProvider : IWipAiProvider
             throw new WipException($"{DisplayName} CLI did not report its version: {exception.Message}", exception);
         }
 
-        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfInterrupted(result.ExitCode, cancellationToken, InterruptGrace);
 
         // Only a whole line in the provider's own format counts, and only when there is exactly
         // one: an update notice or a warning that mentions another version must not decide.

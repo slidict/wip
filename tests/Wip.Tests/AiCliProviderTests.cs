@@ -820,6 +820,39 @@ public class AiCliProviderTests
         Assert.False(Directory.Exists(workingDirectory));
     }
 
+    /// <summary>A Ctrl-C can stop the CLI before wip's handler cancels the token. An exit code
+    /// that means an interruption waits for that cancellation; any other exit code does not.</summary>
+    [Theory]
+    [InlineData(130)]
+    [InlineData(143)]
+    [InlineData(unchecked((int)0xC000013A))]
+    public void AnInterruptExitWaitsForTheCancellation(int exitCode)
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+
+        Assert.ThrowsAny<OperationCanceledException>(
+            () => CliAiProvider.ThrowIfInterrupted(exitCode, cancellation.Token, TimeSpan.FromSeconds(30)));
+    }
+
+    [Fact]
+    public void AnOrdinaryFailureDoesNotWaitForACancellation()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        CliAiProvider.ThrowIfInterrupted(1, cancellation.Token, TimeSpan.FromSeconds(30));
+        CliAiProvider.ThrowIfInterrupted(0, cancellation.Token, TimeSpan.FromSeconds(30));
+        Assert.False(cancellation.IsCancellationRequested);
+    }
+
+    [Fact]
+    public void AnInterruptExitWithoutACancellationIsAPlainFailure()
+    {
+        using var cancellation = new CancellationTokenSource();
+
+        CliAiProvider.ThrowIfInterrupted(130, cancellation.Token, TimeSpan.FromMilliseconds(50));
+        CliAiProvider.ThrowIfInterrupted(130, CancellationToken.None, TimeSpan.FromSeconds(30));
+    }
+
     /// <summary>Waits briefly for a process to be gone (or a zombie nobody has reaped yet).</summary>
     private static void AssertStopped(int pid)
     {
