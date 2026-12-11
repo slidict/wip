@@ -316,7 +316,10 @@ public class AiCliProviderTests
         using var fake = new FakeCli("claude", ClaudeSuccess);
         var provider = new ClaudeCodeProvider(
             confirmedVersions: new HashSet<string> { "1.0.0" }, environment: fake.Environment,
-            resolveExecutable: fake.Resolve, configurationExists: _ => false);
+            resolveExecutable: fake.Resolve, configurationExists: _ => false)
+        {
+            CleanDirectoryRoot = fake.Root,
+        };
 
         var exception = Assert.Throws<WipException>(() => provider.Generate("secret prompt", TestContext.Current.CancellationToken));
 
@@ -332,7 +335,10 @@ public class AiCliProviderTests
         SkipOnWindows();
         using var fake = new FakeCli("codex", CodexSuccess);
         var provider = new CodexProvider(
-            environment: fake.Environment, resolveExecutable: fake.Resolve, configurationExists: _ => false);
+            environment: fake.Environment, resolveExecutable: fake.Resolve, configurationExists: _ => false)
+        {
+            CleanDirectoryRoot = fake.Root,
+        };
 
         var exception = Assert.Throws<WipException>(() => provider.Prepare(TestContext.Current.CancellationToken));
 
@@ -434,7 +440,10 @@ public class AiCliProviderTests
         File.CreateSymbolicLink(link, fake.Executable);
         var provider = new ClaudeCodeProvider(
             new HashSet<string> { FakeVersion }, fake.Environment,
-            name => name == "claude" ? link : null, _ => false);
+            name => name == "claude" ? link : null, _ => false)
+        {
+            CleanDirectoryRoot = fake.Root,
+        };
 
         Assert.Equal(fake.Executable, provider.ResolveExecutable());
         provider.Prepare(TestContext.Current.CancellationToken);
@@ -519,6 +528,7 @@ public class AiCliProviderTests
         var provider = new ClaudeCodeProvider(
             new HashSet<string> { FakeVersion }, fake.Environment, fake.Resolve, _ => false)
         {
+            CleanDirectoryRoot = fake.Root,
             RequestTimeout = TimeSpan.FromMilliseconds(500),
         };
 
@@ -644,7 +654,8 @@ public class AiCliProviderTests
 
         var inner = Directory.CreateDirectory(Path.Combine(root.Path, "tmp", "wip-ai-x"));
 
-        var exception = Assert.Throws<WipException>(() => CliAiProvider.RequireCleanAncestors(inner, home: null));
+        var exception = Assert.Throws<WipException>(
+            () => CliAiProvider.RequireCleanAncestors(inner, home: null, top: root.Path));
 
         Assert.Contains(marker, exception.Message);
     }
@@ -659,10 +670,62 @@ public class AiCliProviderTests
         Directory.CreateDirectory(Path.Combine(root.Path, ".codex"));
         var inner = Directory.CreateDirectory(Path.Combine(root.Path, "tmp", "wip-ai-x"));
 
-        CliAiProvider.RequireCleanAncestors(inner, home: root.Path + Path.DirectorySeparatorChar);
+        CliAiProvider.RequireCleanAncestors(inner, home: root.Path + Path.DirectorySeparatorChar, top: root.Path);
 
         File.WriteAllText(Path.Combine(root.Path, "AGENTS.md"), "instructions");
-        Assert.Throws<WipException>(() => CliAiProvider.RequireCleanAncestors(inner, home: root.Path));
+        Assert.Throws<WipException>(() => CliAiProvider.RequireCleanAncestors(inner, home: root.Path, top: root.Path));
+    }
+
+    /// <summary>The usual Windows layout: TEMP is <c>%USERPROFILE%\AppData\Local\Temp</c> and the
+    /// profile holds the CLIs' folders. That is allowed; the same folder between the home
+    /// directory and the temp folder is not.</summary>
+    [Fact]
+    public void ATempFolderInsideTheHomeDirectoryIsAllowed()
+    {
+        using var root = new TemporaryDirectory();
+        var home = Path.Combine(root.Path, "home");
+        Directory.CreateDirectory(Path.Combine(home, ".claude"));
+        Directory.CreateDirectory(Path.Combine(home, ".codex"));
+        var inner = Directory.CreateDirectory(Path.Combine(home, "AppData", "Local", "Temp", "wip-ai-x"));
+
+        CliAiProvider.RequireCleanAncestors(inner, home: home, top: root.Path);
+        if (OperatingSystem.IsWindows())
+        {
+            CliAiProvider.RequireCleanAncestors(inner, home: home.ToUpperInvariant(), top: root.Path);
+        }
+
+        Directory.CreateDirectory(Path.Combine(home, "AppData", ".claude"));
+        var exception = Assert.Throws<WipException>(
+            () => CliAiProvider.RequireCleanAncestors(inner, home: home, top: root.Path));
+        Assert.Contains(".claude", exception.Message);
+    }
+
+    /// <summary>The bound a test passes is still checked itself, and nothing above it is.</summary>
+    [Fact]
+    public void TheAncestorCheckStopsAfterTheGivenTop()
+    {
+        using var root = new TemporaryDirectory();
+        File.WriteAllText(Path.Combine(root.Path, "AGENTS.md"), "instructions");
+        var top = Directory.CreateDirectory(Path.Combine(root.Path, "top")).FullName;
+        var inner = Directory.CreateDirectory(Path.Combine(top, "wip-ai-x"));
+
+        CliAiProvider.RequireCleanAncestors(inner, home: null, top: top);
+
+        File.WriteAllText(Path.Combine(top, "AGENTS.md"), "instructions");
+        Assert.Throws<WipException>(() => CliAiProvider.RequireCleanAncestors(inner, home: null, top: top));
+    }
+
+    [Fact]
+    public void TheWorkingDirectoryIsMadeInTheGivenRootAndRemovedAfterwards()
+    {
+        SkipOnWindows();
+        using var fake = new FakeCli("claude", ClaudeSuccess);
+
+        fake.Claude().Generate("q", TestContext.Current.CancellationToken);
+
+        var workingDirectory = File.ReadAllText(fake.Record("pwd")).Trim();
+        Assert.Equal(Path.GetFullPath(fake.Root), Path.GetDirectoryName(workingDirectory));
+        Assert.False(Directory.Exists(workingDirectory));
     }
 
     /// <summary>Waits briefly for a process to be gone (or a zombie nobody has reaped yet).</summary>
@@ -783,11 +846,15 @@ public class AiCliProviderTests
             return raw.Length == 0 ? [] : raw[..^1].Split('\0');
         }
 
+        /// <summary>The fake's own folder, where its providers make their working directory so the
+        /// ancestor check sees only folders the test made.</summary>
+        internal string Root => root.Path;
+
         internal ClaudeCodeProvider Claude() =>
-            new(new HashSet<string> { FakeVersion }, Environment, Resolve, _ => false);
+            new(new HashSet<string> { FakeVersion }, Environment, Resolve, _ => false) { CleanDirectoryRoot = Root };
 
         internal CodexProvider Codex() =>
-            new(new HashSet<string> { FakeVersion }, Environment, Resolve, _ => false);
+            new(new HashSet<string> { FakeVersion }, Environment, Resolve, _ => false) { CleanDirectoryRoot = Root };
 
         internal CliProcessRequest Request(string[] shellArguments, long stdoutMaxBytes) => new(
             "/bin/sh", shellArguments, null,

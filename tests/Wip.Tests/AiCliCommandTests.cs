@@ -107,7 +107,10 @@ public class AiCliCommandTests
         var context = new CliContext(new CliOptions(null, null, false, null, false))
         {
             CliAiProviderFactory = _ => new ClaudeCodeProvider(
-                environment: fake.Environment, resolveExecutable: fake.Resolve, configurationExists: _ => false),
+                environment: fake.Environment, resolveExecutable: fake.Resolve, configurationExists: _ => false)
+            {
+                CleanDirectoryRoot = fake.Root,
+            },
             ManualResolver = (_, _) => ("", "stub"),
         };
 
@@ -218,7 +221,10 @@ public class AiCliCommandTests
         using var project = new TemporaryDirectory();
 
         var result = AiResult(DoctorFor(project, _ => new ClaudeCodeProvider(
-            resolveExecutable: fake.Resolve, configurationExists: _ => false)).Call(aiProvider: AiProviderKind.Claude));
+            resolveExecutable: fake.Resolve, configurationExists: _ => false)
+        {
+            CleanDirectoryRoot = fake.Root,
+        }).Call(aiProvider: AiProviderKind.Claude));
 
         Assert.Equal(Doctor.Level.Warn, result.Level);
         Assert.Contains(fake.Executable, result.Message);

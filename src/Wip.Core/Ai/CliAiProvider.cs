@@ -124,6 +124,11 @@ public abstract partial class CliAiProvider : IWipAiProvider
     /// <summary>Overridden only by tests, which cannot wait out the real deadline.</summary>
     internal TimeSpan RequestTimeout { get; init; } = GenerateTimeout;
 
+    /// <summary>For tests only: the folder to make the clean working directory in instead of the
+    /// temp folder. The ancestor check then stops at this folder, so a test does not depend on
+    /// what lies above it on the machine that runs it. Null in production.</summary>
+    internal string? CleanDirectoryRoot { get; init; }
+
     /// <summary>Turns the CLI's stdout into the answer, or throws if it is not a clean,
     /// tool-free success.</summary>
     internal abstract string ParseOutput(string stdout);
@@ -320,10 +325,13 @@ public abstract partial class CliAiProvider : IWipAiProvider
         string path, IReadOnlyList<string> arguments, string? input, TimeSpan timeout, long stdoutMaxBytes,
         long? stdoutMaxLineBytes, CancellationToken cancellationToken)
     {
-        var directory = Directory.CreateTempSubdirectory("wip-ai-");
+        var directory = CleanDirectoryRoot is null
+            ? Directory.CreateTempSubdirectory("wip-ai-")
+            : Directory.CreateDirectory(Path.Combine(CleanDirectoryRoot, "wip-ai-" + Path.GetRandomFileName()));
         try
         {
-            RequireCleanAncestors(directory, environment(OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME"));
+            RequireCleanAncestors(
+                directory, environment(OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME"), CleanDirectoryRoot);
             return CliProcessRunner.Run(
                 new CliProcessRequest(path, arguments, input, BuildEnvironment(), directory.FullName, timeout,
                     stdoutMaxBytes, stdoutMaxLineBytes),
@@ -345,14 +353,16 @@ public abstract partial class CliAiProvider : IWipAiProvider
     /// <param name="directory">The new working directory.</param>
     /// <param name="home">The user's home directory, where each CLI keeps its per-user
     /// configuration folder; <see cref="UserConfigurationMarkers"/> are allowed there.</param>
-    internal static void RequireCleanAncestors(DirectoryInfo directory, string? home)
+    /// <param name="top">The last ancestor to check, for tests; null checks every ancestor up to
+    /// the root, as wip does.</param>
+    internal static void RequireCleanAncestors(DirectoryInfo directory, string? home, string? top = null)
     {
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        var homePath = string.IsNullOrEmpty(home) ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(home));
+        var homePath = NormalizedPath(home);
+        var topPath = NormalizedPath(top);
         for (var current = directory.Parent; current is not null; current = current.Parent)
         {
-            var isHome = homePath is not null &&
-                         string.Equals(Path.TrimEndingDirectorySeparator(current.FullName), homePath, comparison);
+            var currentPath = Path.TrimEndingDirectorySeparator(current.FullName);
+            var isHome = homePath is not null && string.Equals(currentPath, homePath, PathComparison);
             foreach (var marker in ContextMarkers)
             {
                 if (isHome && UserConfigurationMarkers.Contains(marker))
@@ -369,8 +379,19 @@ public abstract partial class CliAiProvider : IWipAiProvider
                         "outside any repository.");
                 }
             }
+
+            if (topPath is not null && string.Equals(currentPath, topPath, PathComparison))
+            {
+                break;
+            }
         }
     }
+
+    private static StringComparison PathComparison =>
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    private static string? NormalizedPath(string? path) =>
+        string.IsNullOrEmpty(path) ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
     private string FailureMessage(CliProcessResult result)
     {
