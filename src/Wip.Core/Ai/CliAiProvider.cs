@@ -375,8 +375,8 @@ public abstract partial class CliAiProvider : IWipAiProvider
                 {
                     throw new WipException(
                         $"The temp folder '{directory.Parent!.FullName}' is inside a directory with '{marker}', " +
-                        "which an AI CLI would read as context. Point TMPDIR (TEMP on Windows) at a folder " +
-                        "outside any repository.");
+                        "which an AI CLI would read as context. Point TMPDIR (on Windows TMP, or TEMP when " +
+                        "TMP is not set) at a folder outside any repository.");
                 }
             }
 
@@ -390,6 +390,9 @@ public abstract partial class CliAiProvider : IWipAiProvider
     private static StringComparison PathComparison =>
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
+    /// <remarks>On Windows <see cref="Path.GetFullPath(string)"/> also expands 8.3 short names
+    /// (as does <see cref="DirectoryInfo"/>), so a TEMP and a USERPROFILE that name the profile
+    /// in different forms still compare equal.</remarks>
     private static string? NormalizedPath(string? path) =>
         string.IsNullOrEmpty(path) ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 

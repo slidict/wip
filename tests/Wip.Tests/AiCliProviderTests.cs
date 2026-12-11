@@ -658,6 +658,9 @@ public class AiCliProviderTests
             () => CliAiProvider.RequireCleanAncestors(inner, home: null, top: root.Path));
 
         Assert.Contains(marker, exception.Message);
+
+        // Windows takes the temp folder from TMP before TEMP, so moving TEMP alone may not help.
+        Assert.Contains("on Windows TMP, or TEMP when TMP is not set", exception.Message);
     }
 
     /// <summary>The CLIs' own per-user folders live in the home directory, which is an ancestor
@@ -698,6 +701,48 @@ public class AiCliProviderTests
         var exception = Assert.Throws<WipException>(
             () => CliAiProvider.RequireCleanAncestors(inner, home: home, top: root.Path));
         Assert.Contains(".claude", exception.Message);
+    }
+
+    /// <summary>On Windows TEMP can name the profile with an 8.3 short name while USERPROFILE
+    /// uses the long one, or the other way round; the home directory is still recognised, since
+    /// both sides are compared after full-path normalization expands the short names.</summary>
+    [Fact]
+    public void AShortNameForTheHomeDirectoryStillMatchesItsLongName()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "8.3 short names exist on Windows only");
+        using var root = new TemporaryDirectory();
+        var home = Path.Combine(root.Path, "LongHomeDirectoryName");
+        Directory.CreateDirectory(Path.Combine(home, ".claude"));
+        Directory.CreateDirectory(Path.Combine(home, "AppData", "wip-ai-x"));
+        var shortHome = ShortName(home);
+        Assert.SkipWhen(
+            shortHome is null || string.Equals(shortHome, home, StringComparison.OrdinalIgnoreCase),
+            "this volume has no 8.3 short names");
+
+        CliAiProvider.RequireCleanAncestors(
+            new DirectoryInfo(Path.Combine(shortHome!, "AppData", "wip-ai-x")), home: home, top: root.Path);
+        CliAiProvider.RequireCleanAncestors(
+            new DirectoryInfo(Path.Combine(home, "AppData", "wip-ai-x")), home: shortHome, top: root.Path);
+
+        Directory.CreateDirectory(Path.Combine(home, "AppData", ".claude"));
+        Assert.Throws<WipException>(() => CliAiProvider.RequireCleanAncestors(
+            new DirectoryInfo(Path.Combine(shortHome!, "AppData", "wip-ai-x")), home: home, top: root.Path));
+    }
+
+    /// <summary>The 8.3 short form of an existing path, as cmd's <c>%~s</c> gives it.</summary>
+    private static string? ShortName(string path)
+    {
+        var startInfo = new System.Diagnostics.ProcessStartInfo("cmd.exe")
+        {
+            Arguments = $"/d /c for %I in (\"{path}\") do @echo %~sI",
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        using var process = System.Diagnostics.Process.Start(startInfo)!;
+        var output = process.StandardOutput.ReadToEnd().Trim();
+        process.WaitForExit();
+        return process.ExitCode == 0 && output.Length > 0 ? output : null;
     }
 
     /// <summary>The bound a test passes is still checked itself, and nothing above it is.</summary>
