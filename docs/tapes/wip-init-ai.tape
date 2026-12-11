@@ -42,8 +42,9 @@ Sleep 500ms
 Type@30ms "One dependency named app: image node:20, workdir /app, volumes .:/app, command npm start, ports 3000:3000. No sync, no interaction."
 Enter
 Enter
-# Screen, not Line: if wip stops with an error instead, the VHS log shows the whole screen.
-Wait+Screen@330s /Save this wip\.yml\? \[y\/N\]/
+# Line, not Screen: the generated wip.yml fills the terminal, and once it scrolls, Wait+Screen
+# no longer sees the newest rows. The prompt stays on the cursor line.
+Wait+Line@330s /Save this wip\.yml\? \[y\/N\]/
 Sleep 3s
 
 Type "y"
