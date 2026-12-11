@@ -2,6 +2,8 @@
 # wip.yml for them and builds llm-context/ (llm.Dockerfile) with wip build.
 # llm-pull fetches the model through an egress gateway and is removed before llm starts.
 # llm runs Ollama and wip on an internal network only, with CPU and memory limits.
+# prepare.sh matches the model's num_thread to cpus: more threads than the quota allows
+# stall generation.
 version: 1
 resource_namespace: wip-tapes
 
@@ -46,5 +48,5 @@ sandboxes:
     network: llm-internal
     volumes: [llm-models]
     resources:
-      cpus: '2'
+      cpus: '4'
       memory: 4g

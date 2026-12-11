@@ -24,7 +24,7 @@ FFmpeg 9.0.2). It needs wip 2.11.0 or newer: older versions reject the
 `report_relay:` key and have no `wip sandbox relay`. The `wip-help-ai` and `wip-init-ai`
 takes have not been recorded yet. They run a Linux build of wip from the recorded commit
 inside a sandbox, next to Ollama 0.40.21 (`llm.Dockerfile` pins the official image by
-digest) and the `qwen2.5:0.5b` model. Install the recording tools from the
+digest) and the `qwen2.5:3b` model. Install the recording tools from the
 [VHS instructions](https://github.com/charmbracelet/vhs#installation),
 [ttyd releases](https://github.com/tsl0922/ttyd/releases), and
 [FFmpeg downloads](https://ffmpeg.org/download.html).
@@ -242,29 +242,42 @@ builds `wip-tapes-llm:latest` from `llm.Dockerfile` and the Linux wip in `linux-
 `wip build`, then:
 
 1. creates `llm-pull` on `llm-egress`, a network whose egress gateway reaches the internet
-   but rejects the LAN, the host and other private destinations, and pulls `qwen2.5:0.5b`
-   into the persistent `llm-models` volume (`ollama pull`, at most 15 minutes);
-2. destroys `llm-pull`, so nothing that can reach the internet runs during the take;
-3. creates `llm` on the internal network `llm-internal` with `cpus: '2'` and `memory: 4g`,
+   but rejects the LAN, the host and other private destinations, checks that the sandboxes
+   see at least four CPUs, and pulls `qwen2.5:3b` into the persistent `llm-models` volume
+   (`ollama pull`, at most 15 minutes);
+2. creates `qwen2.5:3b-demo` from it with `ollama create`: the same weights with
+   temperature 0, so every run gives the same answer, an 8192-token context (help --ai
+   sends about 3600 tokens), and `num_thread 4`, matching `cpus`. Ollama otherwise starts a
+   thread per CPU it sees, and with more threads than the quota allows, generation stalled
+   (measured: 38 tokens in four minutes, against a complete answer in under a minute);
+3. runs `wip manual` with `XDG_DATA_HOME` on the volume (`/models/data`, set in the image),
+   so `llm` reads the manual offline;
+4. destroys `llm-pull`, so nothing that can reach the internet runs during the take;
+5. creates `llm` on the internal network `llm-internal` with `cpus: '4'` and `memory: 4g`,
    waits up to two minutes for `ollama serve` (the image's command) to answer, and checks
-   that `ollama list` shows the model;
-4. logs three checks and stops if one fails: Ollama answers on loopback, `curl` from `llm`
+   that `ollama list` shows the model and the manual is on the volume;
+6. logs three checks and stops if one fails: Ollama answers on loopback, `curl` from `llm`
    to `https://registry.ollama.ai/v2/` and to `http://1.1.1.1/` fails with a network error,
-   and `wslc inspect` shows `NanoCpus` 2000000000 and `Memory` 4294967296;
-5. loads the model with one short prompt, so the visible request does not include loading it.
+   and `wslc inspect` shows `NanoCpus` 4000000000 and `Memory` 4294967296;
+7. loads the model with one short prompt, so the visible request does not include loading it.
 
 Ollama listens on `127.0.0.1:11434` only, and wip inside the same container reaches it at
 `http://localhost:11434/v1`, so the API never leaves the container. Each take opens
 `bash --norc` in `llm` with `wip sandbox exec --interactive`, exports `WIP_AI_BASE_URL` and
 `WIP_AI_MODEL`, and runs the wip command under `timeout --foreground 300` (`--foreground`
 lets `wip init --ai` read the typed request). VHS `Wait` lines bound each pause, so a request
-that never finishes fails the take instead of hanging it. `wip help --ai` also tries to fetch
-the wiki, which fails offline, and then answers from wip's own help text. The init take
-describes `/work/demo-app`, a small Node.js project in the image, and saves the result.
+that never finishes fails the take instead of hanging it. `wip help --ai` prints
+`manual: cached` and answers from the manual pages it selects. The help take fails unless
+the answer names `wip sandbox stop`, which the manual gives for stopping a sandbox while
+keeping its mounts, so a wrong answer is not committed. The init take describes
+`/work/demo-app`, a small Node.js project in the image, with a precise request: looser ones
+made the model write `sync:` blocks that wip rejects, and `wip init --ai` then exits with
+an error before asking to save. It waits for the save question on the whole screen, so a
+failure leaves the screen, wip's error included, in the VHS log. It saves the result.
 The hidden teardown writes the exit status to `/tmp/take.status` and leaves the sandbox.
 `bash docs/tapes/llm-take.sh verify SLUG` fails unless that status is 0 and, for init, the
-generated `wip.yml` was saved. `bash docs/tapes/llm-take.sh cleanup` destroys both
-sandboxes, the volume, both networks and the egress gateway, then checks that each is gone
+generated `wip.yml` was saved, which it prints into the take log.
+`bash docs/tapes/llm-take.sh cleanup` destroys both sandboxes, the volume, both networks and the egress gateway, then checks that each is gone
 and appends the result to `llm-cleanup.log` (`cleanup: complete` or `cleanup: incomplete`).
 The workflow runs verify after a successful take and cleanup after every local AI take,
 even when preparation or VHS failed, and adds `llm-cleanup.log` to the artifact's `logs/`.
@@ -327,7 +340,7 @@ manual ends with `downloaded N manual page(s) to %LOCALAPPDATA%\wip\manual`, sto
 with `wip ps` showing both containers `exited`, restart ends with both `running`, down
 ends with both `not found`, exec prints `message.txt` and then `original`, run shows
 `not found` for both containers and then `original`, dispatch prints
-`hello from the container` twice, help-ai shows an answer and returns to `container$ `, init-ai
+`hello from the container` twice, help-ai shows `manual: cached` and an answer naming `wip sandbox stop`, init-ai
 shows a generated `wip.yml` and `wrote /work/demo-app/wip.yml`, and sandbox relay ends with four `reports.log` lines
 for `demo-pane  wip:reporter  demo` in the order `working`, `blocked`, `working`, `idle`.
 Retake it if a line is missing: the relay restarts its FIFO reader after every report.

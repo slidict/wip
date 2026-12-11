@@ -24,10 +24,14 @@ verify() {
       "$slug" "${status:-nothing}" >&2
     return 1
   fi
-  if [[ $slug == wip-init-ai ]] &&
-    ! timeout 60 wip --config "$config" sandbox exec --timeout 30 llm -- test -s /work/demo-app/wip.yml; then
-    echo 'wip-init-ai: the generated wip.yml was not saved' >&2
-    return 1
+  if [[ $slug == wip-init-ai ]]; then
+    if ! timeout 60 wip --config "$config" sandbox exec --timeout 30 llm -- test -s /work/demo-app/wip.yml; then
+      echo 'wip-init-ai: the generated wip.yml was not saved' >&2
+      return 1
+    fi
+    # The take log keeps what the model generated; wip validated it before saving.
+    echo 'wip-init-ai: saved /work/demo-app/wip.yml:'
+    timeout 60 wip --config "$config" sandbox exec --timeout 30 llm -- cat /work/demo-app/wip.yml
   fi
   printf '%s: the visible command exited 0\n' "$slug"
 }

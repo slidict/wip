@@ -198,11 +198,14 @@ public class WikiTapeTests
         var llm = Assert.Single(resources.Sandboxes, sandbox => sandbox.Name == "llm");
         Assert.True(networks[llm.Network!].Internal);
         Assert.Equal(["llm-models"], llm.Volumes);
-        Assert.Equal(new SandboxResources("2", 2_000_000_000, "4g", 4L * 1024 * 1024 * 1024), llm.Resources);
+        Assert.Equal(new SandboxResources("4", 4_000_000_000, "4g", 4L * 1024 * 1024 * 1024), llm.Resources);
 
         // prepare.sh checks the same values in the inspect output.
         var prepare = ReadFile(Path.Combine(TapesDirectory, "prepare.sh"));
-        Assert.Contains("$nano_cpus != 2000000000 || $memory != 4294967296", prepare);
+        Assert.Contains("$nano_cpus != 4000000000 || $memory != 4294967296", prepare);
+        // More Ollama threads than the CPU quota stalls generation, so the model's num_thread
+        // follows the declared cpus.
+        Assert.Matches($"(?m)^llm_threads={llm.Resources!.Cpus}$", prepare);
     }
 
     /// <summary>
@@ -227,12 +230,38 @@ public class WikiTapeTests
         Assert.All(config.SandboxResources.Sandboxes, sandbox => Assert.Equal("wip-tapes-llm:latest", sandbox.Image));
     }
 
+    /// <summary>
+    /// llm has no route out, so wip help --ai there answers from the manual only if llm-pull
+    /// downloaded it to the volume first. The take then fails unless the answer names the
+    /// command the manual gives, so a wrong answer is never committed as a demo.
+    /// </summary>
+    [Fact]
+    public void HelpAiTakeAnswersFromTheManualAndChecksTheAnswer()
+    {
+        var path = Path.Combine(TapesDirectory, "llm.yml");
+        var mount = Assert.Single(new Config(YamlLoader.LoadText(ReadFile(path), allowAliases: false, path), path)
+            .SandboxResources.Volumes).Mount;
+        var dockerfile = ReadFile(Path.Combine(TapesDirectory, "llm.Dockerfile"));
+        var dataHome = Regex.Match(dockerfile, @"XDG_DATA_HOME=(\S+)");
+        Assert.True(dataHome.Success, "docs/tapes/llm.Dockerfile sets no XDG_DATA_HOME");
+        Assert.StartsWith(mount + "/", dataHome.Groups[1].Value);
+        Assert.Contains("llm-pull -- sh -c 'mkdir -p \"$XDG_DATA_HOME\" && wip manual'", ReadFile(Path.Combine(TapesDirectory, "prepare.sh")));
+
+        var check = Regex.Match(ReadTape("wip-help-ai"), @"^Wait\+Screen@\S+ /(.+)/$", RegexOptions.Multiline);
+        Assert.True(check.Success, "docs/tapes/wip-help-ai.tape does not check the answer");
+        var answer = new Regex(check.Groups[1].Value);
+        Assert.Matches(answer, "use the `wip sandbox stop` command");
+        Assert.Matches(answer, "use the `wip sand\nbox stop` command");
+        Assert.DoesNotMatch(answer, "wip stop sandbox");
+        Assert.DoesNotMatch(answer, "How do I stop a sandbox but keep its volumes?");
+    }
+
     [Theory]
     [MemberData(nameof(LocalAiSlugCases))]
     public void LocalAiTapeAsksThePreparedModelInsideTheSandbox(string slug)
     {
-        var model = Regex.Match(ReadFile(Path.Combine(TapesDirectory, "prepare.sh")), "^llm_model=(\\S+)$", RegexOptions.Multiline);
-        Assert.True(model.Success, "docs/tapes/prepare.sh sets no llm_model");
+        var model = Regex.Match(ReadFile(Path.Combine(TapesDirectory, "prepare.sh")), "^llm_demo_model=(\\S+)$", RegexOptions.Multiline);
+        Assert.True(model.Success, "docs/tapes/prepare.sh sets no llm_demo_model");
         var tape = ReadTape(slug);
         Assert.Contains("Type \"wip sandbox exec --interactive llm -- bash --norc\"", tape);
         Assert.Contains($"WIP_AI_BASE_URL=http://localhost:11434/v1 WIP_AI_MODEL={model.Groups[1].Value}\"", tape);

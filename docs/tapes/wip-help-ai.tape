@@ -26,7 +26,7 @@ Enter
 Wait+Line@30s /^container\$\s*$/
 Sleep 500ms
 
-Type@20ms "export WIP_AI_BASE_URL=http://localhost:11434/v1 WIP_AI_MODEL=qwen2.5:0.5b"
+Type@20ms "export WIP_AI_BASE_URL=http://localhost:11434/v1 WIP_AI_MODEL=qwen2.5:3b-demo"
 Enter
 Sleep 500ms
 
@@ -34,6 +34,10 @@ Sleep 500ms
 Type `timeout --foreground 300 wip help --ai "How do I stop a sandbox but keep its volumes?"`
 Enter
 Wait+Line@330s /^container\$\s*$/
+# The manual's answer: wip sandbox stop keeps the container and its mounts. A take whose
+# answer does not name it fails here, and the VHS log shows the screen. A row break may
+# fall anywhere in a wrapped answer line, so the pattern allows one between any letters.
+Wait+Screen@5s /w\n?i\n?p\s+s\n?a\n?n\n?d\n?b\n?o\n?x\s+s\n?t\n?o\n?p/
 Sleep 5s
 
 Hide

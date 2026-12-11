@@ -6,8 +6,13 @@ set -euo pipefail
 trap 'status=$?; printf "prepare.sh: line %s exited %s: %s\n" "$LINENO" "$status" "$BASH_COMMAND" >&2' ERR
 slug=${1:?Usage: bash docs/tapes/prepare.sh SLUG}
 slugs=(getting-started wip-up wip-build wip-shell wip-logs wip-sync wip-sandbox wip-security-scan wip-init wip-ps wip-config wip-volume wip-doctor wip-version wip-help wip-manual wip-stop wip-restart wip-down wip-exec wip-run wip-dispatch wip-sandbox-relay wip-help-ai wip-init-ai)
-# The local AI takes ask this model; their tapes export the same name as WIP_AI_MODEL.
-llm_model=qwen2.5:0.5b
+# The local AI takes pull llm_model and ask llm_demo_model, the same weights with
+# temperature 0 (the same answer on every run), an 8192-token context (help --ai sends
+# about 3600 tokens with the manual) and llm_threads threads, the llm sandbox's cpus.
+# Their tapes export llm_demo_model as WIP_AI_MODEL.
+llm_model=qwen2.5:3b
+llm_demo_model=qwen2.5:3b-demo
+llm_threads=4
 if [[ $slug == --list ]]; then
   printf '%s\n' "${slugs[@]}"
   exit 0
@@ -91,15 +96,33 @@ if [[ $slug == wip-*-ai ]]; then
   # the only sandbox that can reach the internet.
   timeout 600 wip sandbox create llm-pull
   wait_for_ollama llm-pull 120
+  # llm declares cpus: '4', which the backend refuses on a machine with fewer.
+  cpu_count=$(timeout 60 wip sandbox exec --timeout 30 llm-pull -- nproc | tr -d '\r')
+  echo "check: the sandboxes see ${cpu_count} CPUs"
+  if (( cpu_count < llm_threads )); then
+    echo "check failed: llm needs ${llm_threads} CPUs" >&2
+    exit 1
+  fi
   timeout 960 wip sandbox exec --timeout 900 llm-pull -- ollama pull "$llm_model"
   echo "check: llm-pull fetched $llm_model through the egress gateway"
+  # Without a cap matching the CPU quota, Ollama starts a thread per visible CPU and
+  # generation stalls. The format's \n are printf escapes, so no newline crosses wslc.
+  timeout 360 wip sandbox exec --timeout 300 llm-pull -- sh -c \
+    'printf "FROM %s\nPARAMETER num_thread %s\nPARAMETER num_ctx 8192\nPARAMETER temperature 0\n" "$1" "$2" > /tmp/Modelfile && ollama create "$3" -f /tmp/Modelfile' \
+    sh "$llm_model" "$llm_threads" "$llm_demo_model"
+  echo "check: created $llm_demo_model from $llm_model"
+  # wip help --ai answers from the wiki manual. llm cannot fetch it, so download it here
+  # into XDG_DATA_HOME on the volume; the directory must exist or wip writes a relative path.
+  timeout 360 wip sandbox exec --timeout 300 llm-pull -- sh -c 'mkdir -p "$XDG_DATA_HOME" && wip manual'
   timeout 300 wip sandbox destroy llm-pull
   echo 'check: llm-pull destroyed before llm starts'
 
   # Run Ollama on the internal network only, with the declared limits.
   timeout 600 wip sandbox create llm
   wait_for_ollama llm 120
-  timeout 60 wip sandbox exec --timeout 30 llm -- ollama list | grep -F "$llm_model"
+  timeout 60 wip sandbox exec --timeout 30 llm -- ollama list | grep -F "$llm_demo_model"
+  timeout 60 wip sandbox exec --timeout 30 llm -- sh -c 'test -s "$XDG_DATA_HOME/wip/manual/wip-sandbox.md"'
+  echo 'check: llm reads the manual llm-pull downloaded'
   # The API answers on loopback, so a failing curl below is the network, not the exec path.
   timeout 60 wip sandbox exec --timeout 30 llm -- curl -sSf -o /dev/null http://127.0.0.1:11434/api/version
   echo 'check: Ollama answers on loopback inside llm'
@@ -124,12 +147,12 @@ if [[ $slug == wip-*-ai ]]; then
   nano_cpus=$(grep -o '"NanoCpus": *[0-9]*' <<< "$inspect" | grep -o '[0-9]*$' | head -n 1 || true)
   memory=$(grep -o '"Memory": *[0-9]*' <<< "$inspect" | grep -o '[0-9]*$' | head -n 1 || true)
   echo "check: inspect of llm shows NanoCpus=${nano_cpus:-none} Memory=${memory:-none}"
-  if [[ $nano_cpus != 2000000000 || $memory != 4294967296 ]]; then
-    echo 'check failed: llm must show cpus 2 (2000000000) and memory 4g (4294967296)' >&2
+  if [[ $nano_cpus != 4000000000 || $memory != 4294967296 ]]; then
+    echo 'check failed: llm must show cpus 4 (4000000000) and memory 4g (4294967296)' >&2
     exit 1
   fi
   # Load the model now, so the visible request does not include loading it.
-  timeout 360 wip sandbox exec --timeout 300 llm -- ollama run "$llm_model" 'Reply with OK.' > /dev/null
+  timeout 360 wip sandbox exec --timeout 300 llm -- ollama run "$llm_demo_model" 'Reply with OK.' > /dev/null
   exit 0
 fi
 mkdir -p context/payload source

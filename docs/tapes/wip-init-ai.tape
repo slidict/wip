@@ -27,7 +27,7 @@ Enter
 Wait+Line@30s /^container\$\s*$/
 Sleep 500ms
 
-Type@20ms "export WIP_AI_BASE_URL=http://localhost:11434/v1 WIP_AI_MODEL=qwen2.5:0.5b"
+Type@20ms "export WIP_AI_BASE_URL=http://localhost:11434/v1 WIP_AI_MODEL=qwen2.5:3b-demo"
 Enter
 Sleep 500ms
 
@@ -37,10 +37,13 @@ Enter
 Wait+Screen@30s /Describe the development environment/
 Sleep 500ms
 
-Type "Run the app with npm start on port 3000"
+# Precise enough that the model returns a wip.yml that passes wip's validation; looser
+# requests got sync: blocks it rejects, and wip init --ai exits before asking to save.
+Type@30ms "One dependency named app: image node:20, workdir /app, volumes .:/app, command npm start, ports 3000:3000. No sync, no interaction."
 Enter
 Enter
-Wait+Line@330s /\[y\/N\]/
+# Screen, not Line: if wip stops with an error instead, the VHS log shows the whole screen.
+Wait+Screen@330s /Save this wip\.yml\? \[y\/N\]/
 Sleep 3s
 
 Type "y"

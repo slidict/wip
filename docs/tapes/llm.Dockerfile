@@ -9,9 +9,12 @@ COPY wip /usr/local/bin/wip
 RUN chmod 755 /usr/local/bin/wip
 # Ollama answers on loopback only, so wip in the same container is its only client. Models
 # live on the llm-models volume. Keep a loaded model in memory through the visible take.
+# XDG_DATA_HOME puts wip's manual cache (wip manual, read by wip help --ai) on the same
+# volume: llm-pull downloads it, and llm, which has no route out, reads it.
 # PS1 is the prompt of `bash --norc`, which the tapes open with wip sandbox exec.
 ENV OLLAMA_HOST=127.0.0.1:11434 \
     OLLAMA_MODELS=/models \
+    XDG_DATA_HOME=/models/data \
     OLLAMA_KEEP_ALIVE=30m \
     PS1='container$ '
 # A small project for wip init --ai to describe.
