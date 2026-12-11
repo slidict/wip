@@ -174,7 +174,10 @@ if [[ $slug == wip-*-ai ]]; then
   # Run Ollama on the internal network only, with the declared limits.
   step 600 wip sandbox create llm
   wait_for_ollama llm 120
-  step 60 wip sandbox exec --timeout 30 llm -- ollama list | grep -F "$llm_demo_model"
+  # Captured first: piped into grep, a step stopped by the preparation limit would end
+  # with grep's 1 instead of its 124.
+  models=$(step 60 wip sandbox exec --timeout 30 llm -- ollama list)
+  grep -F "$llm_demo_model" <<< "$models"
   step 60 wip sandbox exec --timeout 30 llm -- sh -c 'test -s "$XDG_DATA_HOME/wip/manual/wip-sandbox.md"'
   # The help answer depends on the manual, which changes with the wiki: log which one this was.
   manual_hash=$(step 60 wip sandbox exec --timeout 30 llm -- sh -c 'cd "$XDG_DATA_HOME/wip/manual" && cat $(ls | sort) | sha256sum' | cut -c1-16)
@@ -189,6 +192,8 @@ if [[ $slug == wip-*-ai ]]; then
     # curl: 6 could not resolve, 7 could not connect, 28 timed out.
     case $status in
       6|7|28) echo "check: egress from llm to $url failed (curl exit $status), as required" ;;
+      # step's own message names it: the preparation limit ran out, not the network check.
+      124) exit 124 ;;
       0)
         echo "check failed: llm reached $url" >&2
         exit 1
@@ -211,10 +216,14 @@ if [[ $slug == wip-*-ai ]]; then
   # Load the model now, so the visible request does not include loading it. --verbose
   # logs the load and prompt times, which tell how fast this machine runs the model.
   # ollama run reads a stdin that is not a terminal into the prompt, so give it none.
-  if ! load_log=$(step 360 wip sandbox exec --timeout 300 llm -- \
-    ollama run --verbose "$llm_demo_model" 'Reply with OK.' < /dev/null 2>&1); then
+  # The status is kept, not negated: 124 is the preparation limit, which the workflow
+  # reports as a timeout, and 1 a step stopped by its own limit or a failed load.
+  load_status=0
+  load_log=$(step 360 wip sandbox exec --timeout 300 llm -- \
+    ollama run --verbose "$llm_demo_model" 'Reply with OK.' < /dev/null 2>&1) || load_status=$?
+  if (( load_status != 0 )); then
     printf '%s\n' "$load_log" >&2
-    exit 1
+    exit "$load_status"
   fi
   grep -E 'duration|rate' <<< "$load_log" | tr -d '\r' || true
   echo "check: llm loaded $llm_demo_model"

@@ -49,15 +49,17 @@ check_init() {
     fi
   done
   # The dependencies block, flattened: a name at two spaces, its keys at four, list items
-  # as "- " at four. Anything deeper, or a list of mappings, comes out as "?" and fails.
+  # as "- " at four. Names and keys must be plain words, so no key can spell the "[]" or
+  # "=" of the encoding (a scalar key "ports[]" is not the list field ports). Anything else,
+  # deeper nesting or a list of mappings included, comes out as "?" and fails.
   dependency=$(awk '
     /^dependencies:$/ { on = 1; next }
     !on { next }
     /^[^ ]/ { exit }
-    /^  [^ -][^:]*:$/ { name = substr($0, 3, length($0) - 3); next }
-    /^    [^ -][^:]*:$/ { key = name "." substr($0, 5, length($0) - 5); next }
-    /^    [^ -][^:]*: / { i = index($0, ": "); print name "." substr($0, 5, i - 5) "=" substr($0, i + 2); next }
-    /^    - [^ ]/ && $0 !~ /^    - [^ ]*: / { print key "[]=" substr($0, 7); next }
+    /^  [A-Za-z0-9_]+:$/ { name = substr($0, 3, length($0) - 3); key = ""; next }
+    /^    [A-Za-z0-9_]+:$/ { key = name "." substr($0, 5, length($0) - 5); next }
+    /^    [A-Za-z0-9_]+: / { i = index($0, ": "); print name "." substr($0, 5, i - 5) "=" substr($0, i + 2); key = ""; next }
+    key != "" && /^    - [^ ]/ && $0 !~ /^    - [^ ]*: / { print key "[]=" substr($0, 7); next }
     { print "?" $0 }
   ' <<< "$effective" | LC_ALL=C sort)
   if [[ $dependency != "$init_dependency" ]]; then

@@ -337,6 +337,9 @@ public class WikiTapeTests
                 command: "npm start"
                 ports: ["3000:3000"]
             """],
+        ["plain flow lists", InitRequested
+            .Replace("    volumes:\n      - .:/app", "    volumes: [.:/app]")
+            .Replace("    ports:\n      - 3000:3000", "    ports: [3000:3000]")],
         ["single quoted, reordered", """
             # generated
             version: 1
@@ -366,6 +369,9 @@ public class WikiTapeTests
         ["longer command", InitRequested.Replace("npm start", "npm start --watch")],
         ["extra dependency", InitRequested + "  redis:\n    image: redis:7\n"],
         ["extra dependency key", InitRequested.Replace("    image: node:20", "    image: node:20\n    restart: always")],
+        // Config keeps unknown keys, and only the list field ports publishes a port.
+        ["ports[] scalar key", InitRequested.Replace("    ports:\n      - 3000:3000", "    ports[]: 3000:3000")],
+        ["ports scalar", InitRequested.Replace("    ports:\n      - 3000:3000", "    ports: 3000:3000")],
     ];
 
     /// <summary>
