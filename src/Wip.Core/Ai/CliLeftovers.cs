@@ -60,9 +60,10 @@ internal sealed partial class CliLeftovers : IDisposable
                 holder.Kill(entireProcessTree: true);
             }
             catch (Exception exception) when (exception is ArgumentException or InvalidOperationException
-                                                  or Win32Exception or NotSupportedException)
+                                                  or Win32Exception or NotSupportedException
+                                                  or AggregateException)
             {
-                // Already gone.
+                // Already gone, or a descendant wip may not signal.
             }
         }
     }

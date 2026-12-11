@@ -231,9 +231,11 @@ internal static class CliProcessRunner
                 process.Kill(entireProcessTree: true);
             }
         }
-        catch (Exception exception) when (exception is InvalidOperationException or Win32Exception or NotSupportedException)
+        catch (Exception exception) when (exception is InvalidOperationException or Win32Exception
+                                              or NotSupportedException or AggregateException)
         {
-            // Already gone, or not ours to kill any more.
+            // Already gone, or not ours to kill any more. AggregateException: a descendant wip may
+            // not signal; this runs in a finally, so throwing would hide the run's own error.
         }
 
         try
