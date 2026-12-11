@@ -144,6 +144,15 @@ internal sealed partial class CliContext
     /// neither read the user's manual cache nor reach the network.</summary>
     internal Func<string, bool, (string Excerpt, string Source)> ManualResolver { get; init; } = ResolveManual;
 
+    /// <summary>Whether the openai-compatible server answers. Replaced only by tests, which must
+    /// not depend on what listens on the machine that runs them.</summary>
+    internal Func<string, bool, bool> AiServerAvailable { get; init; } =
+        (baseUrl, allowRemoteAi) => LocalAiProvider.IsAvailable(baseUrl, allowRemoteAi);
+
+    /// <summary>Builds the checks <c>wip doctor</c> runs. Replaced only by tests, which give it a
+    /// fake environment and AI server instead of the machine's own; null builds the real one.</summary>
+    internal Func<Doctor>? DoctorFactory { get; init; }
+
     /// <summary>Reads <c>WIP_AI_PROVIDER</c>. Replaced only by tests, which must not change the
     /// process environment that other tests share.</summary>
     internal Func<string?> AiProviderFromEnvironment { get; init; } =
@@ -276,7 +285,7 @@ internal sealed partial class CliContext
         return 0;
     }
 
-    private static int InitWithAi(string path, string? url, bool allowRemoteAi)
+    private int InitWithAi(string path, string? url, bool allowRemoteAi)
     {
         var baseUrl = LocalAiProvider.ResolveBaseUrl(url);
         var endpoint = LocalAiProvider.ValidateBaseUrl(baseUrl, allowRemoteAi);
@@ -288,7 +297,7 @@ internal sealed partial class CliContext
         // where it is about to go.
         var payload = CollectInitPayload(path);
         AnnounceDestination(EndpointDestination(endpoint), payload.Sending);
-        if (!LocalAiProvider.IsAvailable(baseUrl, allowRemoteAi))
+        if (!AiServerAvailable(baseUrl, allowRemoteAi))
         {
             throw new WipException(
                 $"{LocalAiProvider.NotFoundMessage(baseUrl)} Run `wip doctor` to check again.");
@@ -358,7 +367,7 @@ internal sealed partial class CliContext
         // `wip help --ai` sends the question and wip's own help text, never project files — but
         // the destination is still announced before the probe below opens a connection to it.
         AnnounceDestination(EndpointDestination(endpoint), []);
-        if (!LocalAiProvider.IsAvailable(baseUrl, allowRemoteAi))
+        if (!AiServerAvailable(baseUrl, allowRemoteAi))
         {
             throw new WipException(
                 $"{LocalAiProvider.NotFoundMessage(baseUrl)} Run `wip doctor` to check again.");
@@ -625,8 +634,8 @@ internal sealed partial class CliContext
                 $"--url applies only to the openai-compatible AI provider, not {AiProviderSelection.NameOf(kind)}");
         }
 
-        var results = new Doctor(Loader, Environment, cliProvider: CliAiProviderFactory)
-            .Call(url, aiProvider: kind, aiProviderProblem: providerProblem);
+        var doctor = DoctorFactory?.Invoke() ?? new Doctor(Loader, Environment, cliProvider: CliAiProviderFactory);
+        var results = doctor.Call(url, aiProvider: kind, aiProviderProblem: providerProblem);
         foreach (var result in results)
         {
             Console.WriteLine($"[{result.Level.ToString().ToUpperInvariant()}] {result.Message}");

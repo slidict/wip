@@ -280,10 +280,12 @@ public class AiCliCommandTests
     [Fact]
     public void DoctorReportsAnUnknownEnvironmentProviderAndRunsTheOtherChecks()
     {
+        using var project = new TemporaryDirectory();
         var context = new CliContext(new CliOptions(null, null, false, null, false))
         {
             AiProviderFromEnvironment = () => "Claude",
             CliAiProviderFactory = _ => throw new InvalidOperationException("no CLI check expected"),
+            DoctorFactory = () => OfflineDoctor(project),
         };
 
         var (_, stdout, _) = Capture(() => context.Doctor());
@@ -308,10 +310,13 @@ public class AiCliCommandTests
     [Fact]
     public void UrlWithoutAProviderSelectsTheServerWhateverTheEnvironmentSays()
     {
+        using var project = new TemporaryDirectory();
         var context = new CliContext(new CliOptions(null, null, false, null, false))
         {
             AiProviderFromEnvironment = () => "claude",
             CliAiProviderFactory = _ => throw new InvalidOperationException("the CLI provider must not be used"),
+            AiServerAvailable = (_, _) => false,
+            DoctorFactory = () => OfflineDoctor(project),
         };
 
         var help = Assert.Throws<WipException>(() => Capture(() => context.HelpAi("http://localhost:1", ["q"])));
@@ -402,6 +407,14 @@ public class AiCliCommandTests
         new ConfigLoader(project.Path), new FakeEnvironment(), new CommandResolver([]),
         aiAvailable: _ => throw new InvalidOperationException("the server check must not run"),
         cliProvider: provider);
+
+    /// <summary>A doctor that touches neither the machine's tools nor its network: a fake
+    /// environment, no executables found and no AI server listening.</summary>
+    private static Doctor OfflineDoctor(TemporaryDirectory project) => new(
+        new ConfigLoader(project.Path), new FakeEnvironment(), new CommandResolver([]), new CommandResolver([]),
+        aiAvailable: _ => false,
+        aiDiscoverModel: _ => throw new InvalidOperationException("no server to ask"),
+        cliProvider: _ => throw new InvalidOperationException("no CLI check expected"));
 
     private static CliContext ContextFor(FakeCli fake, string? configPath) =>
         new(new CliOptions(configPath, null, false, null, false))
