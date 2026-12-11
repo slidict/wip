@@ -213,8 +213,7 @@ jobs:
             follow_pid=$!
           }
           stop_follow() {
-            # tail polls once a second where inotify is missing (with a 0.2-second poll, the
-            # AI takes stalled before their first command); let it copy the last lines first.
+            # tail polls once a second where inotify is missing; let it copy the last lines first.
             sleep 2
             kill "$follow_pid" 2> /dev/null || true
             wait "$follow_pid" 2> /dev/null || true
