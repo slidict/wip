@@ -20,8 +20,19 @@ The entrypoint validates the inputs, finds and renames the two interfaces, drops
 
 After exposure and each refresh, the entrypoint replaces `/run/wip-egress/state` atomically. The file contains `status=active|blocked`, `discovery=enabled|disabled`, `public=<space-separated addresses>`, and `updated=<epoch seconds>`. With discovery disabled, status is active and the public address list is empty.
 
-The egress gateway workflow builds and scans the amd64 and arm64 images and smoke-tests amd64. Publishing from `main` creates a multi-platform image tagged `sha-<full commit SHA>`. Pin the digest reference printed in the workflow summary. The scheduled scan checks the image pinned in wip's source.
+## Verification and updates
 
-## Updates
+**Publishing is paused** until the workflow can publish the exact images it verified. Neither a merge nor a manual run pushes a new gateway image. Weekly and manual scans still check the digest pinned in source for fixable HIGH and CRITICAL vulnerabilities.
 
-Dependabot proposes updates to the base image. Each build refreshes the installed packages with `apk upgrade`. The weekly scan of the pinned digest fails when it finds a new fixable HIGH or CRITICAL vulnerability. To refresh the gateway, merge a base image update or dispatch the workflow on `main`, then pin the new verified digest in wip's source.
+Dependabot proposes Alpine updates. The Egress gateway workflow builds, smoke-tests and scans both linux/amd64 and linux/arm64 for gateway or workflow changes and on manual runs. The `gateway-verified` check also reports when a pull request does not affect the gateway.
+
+Open the workflow run in GitHub Actions and download `gateway-evidence-<commit SHA>-<attempt>` under Artifacts. The retention period is 90 days. The SHA identifies the tested merge commit on pull requests. `build.json` records the tested commit, head, base and run. Each platform directory contains:
+
+- The Alpine reference, index and selected platform digest, plus the local gateway image ID.
+- The final installed packages in `packages.tsv` (name, version, revision, architecture) and a CycloneDX software bill of materials.
+- Trivy vulnerability JSON and the database update time. Fixable HIGH and CRITICAL findings fail verification.
+- The smoke test log and exit status.
+
+Pull requests also include the base branch build inputs and packages under `previous/`. See `diff.txt` or the job summary for additions, removals, upgrades and downgrades. Both builds use live APK repositories, so this comparison describes the two builds in this run. It cannot establish what is currently deployed. Failed runs may contain partial evidence.
+
+Run `sh gateway/test/evidence-test.sh` with Alpine's `apk` on PATH or set `APK` to the path of an apk executable.
