@@ -2,8 +2,6 @@ name: Egress gateway
 
 on:
   pull_request:
-    branches: [main]
-    paths: ['gateway/**', '.github/workflows/egress-gateway.yml']
   push:
     branches: [main]
     paths: ['gateway/**', '.github/workflows/egress-gateway.yml']
@@ -11,109 +9,125 @@ on:
     - cron: "37 4 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  build:
+  changes:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        arch: [amd64, arm64]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      # Docker loads one architecture at a time for smoke testing and scanning.
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: gateway
-          platforms: linux/${{ matrix.arch }}
-          tags: wip-egress-gateway:test-${{ matrix.arch }}
-          load: true
-      - name: Smoke test
-        if: matrix.arch == 'amd64'
-        run: bash gateway/test/smoke.sh wip-egress-gateway:test-amd64
-      - name: Scan the local image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: wip-egress-gateway:test-${{ matrix.arch }}
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: 1
-          version: v0.77.0
-
-  publish:
-    needs: build
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
+    outputs:
+      affected: ${{ steps.paths.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          affected=true
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            if git diff --quiet "$BASE...$HEAD_SHA" -- gateway/ .github/workflows/egress-gateway.yml; then
+              affected=false
+            else
+              result=$?
+              [[ $result == 1 ]] || exit "$result"
+            fi
+          fi
+          echo "affected=$affected" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        id: image
-        with:
-          context: gateway
-          platforms: linux/amd64,linux/arm64
-          tags: ghcr.io/slidict/wip-egress-gateway:sha-${{ github.sha }}
-          push: true
-          # Keep the index limited to the two platform manifests.
-          provenance: false
-          sbom: false
-      - name: Smoke test the published amd64 image
+      - name: Record build inputs
         env:
-          IMAGE_REF: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          docker pull --platform linux/amd64 "$IMAGE_REF"
-          bash gateway/test/smoke.sh "$IMAGE_REF"
-      # Scan the registry manifests even after the amd64 image is pulled locally.
-      - name: Scan the published amd64 image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        env:
-          TRIVY_IMAGE_SRC: remote
-          TRIVY_PLATFORM: linux/amd64
-          TRIVY_USERNAME: ${{ github.actor }}
-          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          mkdir -p "$RUNNER_TEMP/evidence"
+          jq -n '{commit:env.GITHUB_SHA, head:env.HEAD_SHA, base:env.BASE, run:env.GITHUB_RUN_ID,
+            attempt:env.GITHUB_RUN_ATTEMPT}' > "$RUNNER_TEMP/evidence/build.json"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
         with:
-          image-ref: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: 1
-          version: v0.77.0
-      - name: Scan the published arm64 image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        env:
-          TRIVY_IMAGE_SRC: remote
-          TRIVY_PLATFORM: linux/arm64
-          TRIVY_USERNAME: ${{ github.actor }}
-          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: previous
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
+        id: setup
         with:
-          image-ref: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: 1
           version: v0.77.0
-      - name: Report the verified reference to pin
+      - name: Verify ${{ matrix.arch }}
+        id: verify
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: bash gateway/test/verify.sh ${{ matrix.arch }}
+      - name: Upload gateway evidence
+        id: upload
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gateway-evidence-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence/
+          retention-days: 90
+          if-no-files-found: error
+      - name: Require platform verification and the upload
+        if: ${{ !cancelled() }}
+        run: |
+          test "${{ steps.verify.outcome }}" = success
+          test "${{ steps.upload.outcome }}" = success
+          test -n "${{ steps.upload.outputs.artifact-id }}"
+
+  gateway-verified:
+    needs: [changes, build]
+    if: always() && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check required results
         env:
-          IMAGE_REF: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
-        run: printf 'Verified reference to pin\n\n`%s`\n' "$IMAGE_REF" >> "$GITHUB_STEP_SUMMARY"
+          AFFECTED: ${{ needs.changes.outputs.affected }}
+        run: |
+          test "${{ needs.changes.result }}" = success
+          case "$AFFECTED" in
+            false)
+              test "${{ github.event_name }}" = pull_request
+              echo "Gateway was not affected." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            true) test "${{ needs.build.result }}" = success ;;
+            *) exit 1 ;;
+          esac
+
+  publish:
+    # A later change will publish the verified artifact without rebuilding.
+    # Accept evidence only from push or workflow_dispatch runs on main, never from pull_request.
+    if: ${{ false }}
+    needs: gateway-verified
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: echo "Gateway publication is paused."
 
   scan-pinned:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
