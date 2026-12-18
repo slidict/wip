@@ -9,3 +9,7 @@ publish/
 
 # Runtime journals and scanner caches beside any in-tree configuration.
 **/.wip/
+
+# Code coverage reports
+TestResults/
+*.cobertura.xml

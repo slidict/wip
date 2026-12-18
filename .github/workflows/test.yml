@@ -50,7 +50,46 @@ jobs:
         run: dotnet build wip.slnx --configuration Release --no-restore
 
       - name: Run tests
+        if: matrix.os != 'ubuntu-latest'
         run: dotnet test tests/Wip.Tests/Wip.Tests.csproj --configuration Release --no-build --no-restore
+
+      # ubuntu-latest is the one matrix entry that exercises the golden corpus in full (see
+      # the matrix comment above), so it is the representative run for coverage: it produces
+      # a Cobertura report for the Code Coverage package already wired into Wip.Tests via
+      # tests/Wip.Tests/testconfig.json.
+      - name: Run tests with coverage
+        if: matrix.os == 'ubuntu-latest'
+        run: >
+          dotnet test tests/Wip.Tests/Wip.Tests.csproj --configuration Release --no-build --no-restore
+          -- --coverage --coverage-output coverage.cobertura.xml
+
+      - name: Upload coverage artifact
+        if: matrix.os == 'ubuntu-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-report-csharp
+          path: TestResults/coverage.cobertura.xml
+
+  upload-coverage-csharp:
+    name: Upload coverage report
+    needs: test
+    if: ${{ !cancelled() && needs.test.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      code-quality: write
+    steps:
+      - name: Download coverage artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: coverage-report-csharp
+
+      - name: Upload coverage report
+        uses: actions/upload-code-coverage@2b21a77928be8d5168c2b9581a67f2adbebacc52 # v1.4.4
+        with:
+          file: coverage.cobertura.xml
+          language: C#
+          label: code-coverage-agent
 
   publish:
     name: Native AOT publish
