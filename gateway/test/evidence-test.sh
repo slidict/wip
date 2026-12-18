@@ -53,4 +53,8 @@ printf 'common 1 r0 aarch64\narm-only 2 r1 aarch64\n' > "$tmp/arm-new"
 [ "$(sh "$script" diff "$tmp/arm" "$tmp/arm")" = 'No package changes' ]
 if sh "$script" diff "$tmp/missing" "$tmp/new" > "$tmp/result"; then exit 1; fi
 grep -q '^unverified:' "$tmp/result"
+printf '%s\n' '{"Results":[{"Class":"os-pkgs","Type":"alpine"}]}' > "$tmp/report"
+sh "$script" scan "$tmp/report"
+jq '.Results += [{"Secrets":[{"Severity":"LOW"}]}]' "$tmp/report" > "$tmp/secret"
+if sh "$script" scan "$tmp/secret"; then exit 1; fi
 echo "Evidence tests passed"

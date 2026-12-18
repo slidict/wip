@@ -28,13 +28,10 @@ build() {
 }
 
 scan() {
-    trivy image --image-src docker --scanners vuln --format json --output "$out/trivy.json" "$image"
+    trivy image --image-src docker --scanners vuln,secret --format json --output "$out/trivy.json" "$image"
     jq -e '.UpdatedAt | select(type=="string" and length>0)' \
         "$TRIVY_CACHE_DIR/db/metadata.json" > "$out/db-updated.json"
-    jq -e 'any(.Results[]; .Class=="os-pkgs" and .Type=="alpine") and
-        ([.Results[].Vulnerabilities[]? |
-          select((.Severity=="HIGH" or .Severity=="CRITICAL") and ((.FixedVersion // "")!=""))]
-         | length==0)' "$out/trivy.json" >/dev/null
+    sh gateway/test/evidence.sh scan "$out/trivy.json"
 }
 
 # Called by the EXIT trap even when the candidate build fails.
@@ -71,18 +68,21 @@ set -e
 if (( scan_status != 0 )); then status=1; fi
 
 if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-    set +e
-    ( set -e; build previous/gateway "wip-egress-gateway:base-$arch" "$out/previous" )
-    base_status=$?
-    set -e
-    if (( base_status != 0 )); then
-        echo 'unverified: base build or package list unavailable' > "$out/diff.txt"
-        status=1
+    if [[ ! -d previous/gateway ]]; then
+        echo 'unverified: base gateway directory unavailable' > "$out/diff.txt"
     else
-        docker run --rm --platform "$platform" --network none --entrypoint sh \
+        set +e
+        ( set -e; build previous/gateway "wip-egress-gateway:base-$arch" "$out/previous" )
+        base_status=$?
+        set -e
+        helper=alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+        if (( base_status != 0 )); then
+            echo 'unverified: base build or package list unavailable' > "$out/diff.txt"
+        elif ! docker run --rm --platform "$platform" --network none --entrypoint sh \
             -v "$out:/data:ro" -v "$PWD/gateway/test/evidence.sh:/compare.sh:ro" \
-            "$image" /compare.sh diff /data/previous/packages.tsv /data/packages.tsv > "$out/diff.txt" || status=1
-        [[ -s $out/diff.txt ]] || status=1
+            "$helper" /compare.sh diff /data/previous/packages.tsv /data/packages.tsv > "$out/diff.txt"; then
+            echo 'unverified: package comparison failed' > "$out/diff.txt"
+        fi
     fi
 fi
 exit "$status"

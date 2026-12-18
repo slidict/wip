@@ -44,7 +44,15 @@ jobs:
   build:
     needs: changes
     if: needs.changes.outputs.affected == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     steps:
@@ -61,37 +69,33 @@ jobs:
             attempt:env.GITHUB_RUN_ATTEMPT}' > "$RUNNER_TEMP/evidence/build.json"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: github.event_name == 'pull_request'
+        continue-on-error: true
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: previous
           persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
         id: setup
         with:
           version: v0.77.0
-      - name: Verify amd64
-        id: amd64
-        run: bash gateway/test/verify.sh amd64
-      - name: Verify arm64
-        id: arm64
-        if: always() && steps.setup.outcome == 'success'
-        run: bash gateway/test/verify.sh arm64
+      - name: Verify ${{ matrix.arch }}
+        id: verify
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: bash gateway/test/verify.sh ${{ matrix.arch }}
       - name: Upload gateway evidence
         id: upload
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: gateway-evidence-${{ github.sha }}-${{ github.run_attempt }}
+          name: gateway-evidence-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/evidence/
           retention-days: 90
           if-no-files-found: error
-      - name: Require both platforms and the upload
-        if: always()
+      - name: Require platform verification and the upload
+        if: ${{ !cancelled() }}
         run: |
-          test "${{ steps.amd64.outcome }}" = success
-          test "${{ steps.arm64.outcome }}" = success
+          test "${{ steps.verify.outcome }}" = success
           test "${{ steps.upload.outcome }}" = success
           test -n "${{ steps.upload.outputs.artifact-id }}"
 
@@ -117,6 +121,7 @@ jobs:
 
   publish:
     # A later change will publish the verified artifact without rebuilding.
+    # Accept evidence only from push or workflow_dispatch runs on main, never from pull_request.
     if: ${{ false }}
     needs: gateway-verified
     runs-on: ubuntu-latest

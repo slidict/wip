@@ -21,6 +21,13 @@ list)
     ' > "${2:?output list required}"
     sort -o "$2" "$2"
     ;;
+scan)
+    jq -e 'any(.Results[]; .Class=="os-pkgs" and .Type=="alpine") and
+        all(.Results[]; (.Secrets // [] | length) == 0) and
+        ([.Results[].Vulnerabilities[]? |
+          select((.Severity=="HIGH" or .Severity=="CRITICAL") and ((.FixedVersion // "")!=""))]
+         | length==0)' "$2" >/dev/null
+    ;;
 diff)
     for file in "$2" "$3"; do
         if [ ! -s "$file" ]; then
@@ -61,5 +68,5 @@ diff)
         printf '%s %s %s %s -> %s\n' "$kind" "$name" "$arch" "$before" "$after"
     done
     ;;
-*) echo "Usage: $0 list OUTPUT < installed | diff BASE CANDIDATE" >&2; exit 2 ;;
+*) echo "Usage: $0 list OUTPUT < installed | diff BASE CANDIDATE | scan REPORT" >&2; exit 2 ;;
 esac
