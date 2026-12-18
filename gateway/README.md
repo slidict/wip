@@ -28,6 +28,8 @@ Weekly and manual scans of the pinned digest continue. If a scan fails during th
 
 Dependabot proposes Alpine updates. The Egress gateway workflow builds, smoke-tests and scans both linux/amd64 and linux/arm64 for gateway or workflow changes and on manual runs. Any secret or fixable HIGH or CRITICAL vulnerability fails verification. The `gateway-verified` check also reports when a pull request does not affect the gateway.
 
+When making `gateway-verified` a required check, pin its source to GitHub Actions. A pull request can change its own workflow, so workflow changes still need human review.
+
 Open the workflow run in GitHub Actions and download `gateway-evidence-<arch>-<commit SHA>-<attempt>` under Artifacts. The retention period is 90 days. The SHA identifies the tested merge commit on pull requests. `build.json` records the tested commit, head, base and run. Each platform directory contains:
 
 - The Alpine reference, index and selected platform digest, plus the local gateway image ID.

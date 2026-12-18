@@ -18,8 +18,9 @@ updates:
       default-days: 3
 
   # The base is pinned by tag and digest, and Dependabot updates both.
-  # Merging the PR rebuilds and publishes the gateway image.
-  # Pin the new digest in wip's source by hand.
+  # Merging a base-image update only verifies it. Publishing is paused
+  # (see gateway/README.md). There is no new digest to pin until the
+  # workflow can publish the verified artifact.
   - package-ecosystem: "docker"
     directory: "/gateway"
     schedule:
