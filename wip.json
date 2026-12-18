@@ -1,12 +1,12 @@
 {
-  "version": "2.16.0",
+  "version": "2.17.0",
   "description": "A developer-friendly CLI wrapper for Microsoft WSLC.",
   "homepage": "https://github.com/slidict/wip",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/slidict/wip/releases/download/v2.16.0/wip-2.16.0-win-x64.zip",
-      "hash": "b2d5ee4faa4a2b0ad8c31a80493d302068ff122400ac34e69da856f979e8624d"
+      "url": "https://github.com/slidict/wip/releases/download/v2.17.0/wip-2.17.0-win-x64.zip",
+      "hash": "530c1747ffe33d911b4e32a8f710fc4aef8090b68657f357c93bc9604c60c1ef"
     }
   },
   "bin": "wip.exe",
