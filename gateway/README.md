@@ -20,7 +20,24 @@ The entrypoint validates the inputs, finds and renames the two interfaces, drops
 
 After exposure and each refresh, the entrypoint replaces `/run/wip-egress/state` atomically. The file contains `status=active|blocked`, `discovery=enabled|disabled`, `public=<space-separated addresses>`, and `updated=<epoch seconds>`. With discovery disabled, status is active and the public address list is empty.
 
-The egress gateway workflow builds and scans the amd64 and arm64 images and smoke-tests amd64. Publishing from `main` creates a multi-platform image tagged `sha-<full commit SHA>`. Pin the digest reference printed in the workflow summary. The scheduled scan checks the image pinned in wip's source.
+## Checks and publishing
+
+On pull requests and publications, the egress gateway workflow builds, smoke-tests, and scans (Trivy, fixable HIGH and CRITICAL) both platforms on native runners: amd64 on `ubuntu-latest` and arm64 on `ubuntu-24.04-arm`. The check names are `build (amd64)` and `build (arm64)`.
+
+A push to `main` or a dispatch on `main` publishes the images that passed, without rebuilding them. They are scanned again with a freshly downloaded vulnerability database just before the push. The result is a two-platform image tagged `sha-<full commit SHA>` (the per-platform images are also tagged `sha-<SHA>-amd64` and `sha-<SHA>-arm64`). Pin the digest reference printed in the workflow summary. The scheduled scan checks the image pinned in wip's source.
+
+Each publication is also a GitHub Deployment of the commit to the `gateway` environment. It is `success` only if both platforms passed and were published. Otherwise it is `failure` or `error`, with the failed jobs and steps in its description and a link to the run.
+
+### Evidence
+
+| Artifact | Contents |
+| --- | --- |
+| `gateway-evidence-<arch>-<attempt>` | Commit SHA and image ID (`image.json`), installed packages (`packages.tsv`), CycloneDX SBOM, Trivy result, smoke test log, step outcomes (`result.json`) |
+| `gateway-evidence-publish-<attempt>` | Index and platform digests (`published.json`), manifests, pre-publish Trivy results |
+
+Pull requests push nothing, so they record image IDs but no index or manifest digests. When a pull request changes the base image, `base-change/` in each platform artifact adds the old and new base digests, the upstream index with its source annotations, and package differences for both the base image and the built gateway.
+
+Artifacts are kept for up to 90 days, subject to the repository's retention limit.
 
 ## Updates
 

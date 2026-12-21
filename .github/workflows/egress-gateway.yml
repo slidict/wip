@@ -15,43 +15,138 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    if: github.event_name != 'schedule'
+  deployment:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        arch: [amd64, arm64]
+    permissions:
+      contents: read
+      deployments: write
+    outputs:
+      id: ${{ steps.create.outputs.id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Create the gateway deployment
+        id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash gateway/ci/deployment.sh create
 
-      # Docker loads one architecture at a time for smoke testing and scanning.
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+  build:
+    name: build (${{ matrix.arch }})
+    needs: deployment
+    # The deployment job is skipped on pull requests.
+    if: >-
+      !cancelled() && github.event_name != 'schedule' &&
+      (needs.deployment.result == 'success' || needs.deployment.result == 'skipped')
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          # The base branch side of a pull request merge commit.
+          fetch-depth: 2
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: gateway
           platforms: linux/${{ matrix.arch }}
           tags: wip-egress-gateway:test-${{ matrix.arch }}
           load: true
+          provenance: false
+          sbom: false
+      - name: Record the image and its packages
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash gateway/ci/evidence.sh image wip-egress-gateway:test-${{ matrix.arch }} ${{ matrix.arch }}
+      - name: Record the base image change
+        if: github.event_name == 'pull_request'
+        run: bash gateway/ci/evidence.sh base-change wip-egress-gateway:test-${{ matrix.arch }} ${{ matrix.arch }}
       - name: Smoke test
-        if: matrix.arch == 'amd64'
-        run: bash gateway/test/smoke.sh wip-egress-gateway:test-amd64
-      - name: Scan the local image
+        id: smoke
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          mkdir -p evidence
+          bash gateway/test/smoke.sh wip-egress-gateway:test-${{ matrix.arch }} 2>&1 | tee evidence/smoke.log
+      - name: Write the SBOM
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: wip-egress-gateway:test-${{ matrix.arch }}
+          format: cyclonedx
+          output: evidence/sbom.cdx.json
+          version: v0.77.0
+      - name: Trivy scan
+        id: scan
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: wip-egress-gateway:test-${{ matrix.arch }}
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: 1
+          format: json
+          output: evidence/trivy.json
           version: v0.77.0
+      - name: Show the findings
+        if: ${{ !cancelled() && steps.scan.outcome == 'failure' }}
+        run: |
+          jq -r '.Results[]?.Vulnerabilities[]? |
+            "::error::linux/${{ matrix.arch }}: \(.VulnerabilityID) \(.Severity) \(.PkgName) \(.InstalledVersion), fixed in \(.FixedVersion)"' \
+            evidence/trivy.json
+      - name: Save the checked image
+        if: needs.deployment.result == 'success'
+        run: |
+          mkdir image
+          docker save --output image/image.tar wip-egress-gateway:test-${{ matrix.arch }}
+          cp evidence/image-id.txt image/
+      - name: Keep the checked image for publishing
+        if: needs.deployment.result == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gateway-image-${{ matrix.arch }}
+          path: image/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      - name: Record the results
+        if: always()
+        env:
+          BUILD: ${{ steps.build.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          SCAN: ${{ steps.scan.outcome }}
+          JOB: ${{ job.status }}
+        run: |
+          mkdir -p evidence
+          jq -n --arg commit "$GITHUB_SHA" --arg platform linux/${{ matrix.arch }} \
+            --arg build "$BUILD" --arg smoke "$SMOKE" --arg scan "$SCAN" --arg job "$JOB" \
+            '{commit: $commit, platform: $platform, build: $build, smoke_test: $smoke, trivy: $scan, job: $job}' \
+            > evidence/result.json
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gateway-evidence-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
 
   publish:
-    needs: build
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [deployment, build]
+    if: >-
+      !cancelled() && needs.deployment.result == 'success' && needs.build.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -60,60 +155,78 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: gateway-image-amd64
+          path: images/amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: gateway-image-arm64
+          path: images/arm64
+      - name: Prepare the evidence directory
+        run: mkdir evidence
+      # The images are not rebuilt. Scan them again with a fresh database before pushing.
+      - name: Trivy scan amd64 before publishing
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          input: images/amd64/image.tar
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: 1
+          format: json
+          output: evidence/trivy-amd64.json
+          cache: false
+          version: v0.77.0
+      - name: Trivy scan arm64 before publishing
+        if: ${{ !cancelled() }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          input: images/arm64/image.tar
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: 1
+          format: json
+          output: evidence/trivy-arm64.json
+          cache: false
+          version: v0.77.0
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        id: image
-        with:
-          context: gateway
-          platforms: linux/amd64,linux/arm64
-          tags: ghcr.io/slidict/wip-egress-gateway:sha-${{ github.sha }}
-          push: true
-          # Keep the index limited to the two platform manifests.
-          provenance: false
-          sbom: false
-      - name: Smoke test the published amd64 image
-        env:
-          IMAGE_REF: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
-        run: |
-          docker pull --platform linux/amd64 "$IMAGE_REF"
-          bash gateway/test/smoke.sh "$IMAGE_REF"
-      # Scan the registry manifests even after the amd64 image is pulled locally.
-      - name: Scan the published amd64 image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        env:
-          TRIVY_IMAGE_SRC: remote
-          TRIVY_PLATFORM: linux/amd64
-          TRIVY_USERNAME: ${{ github.actor }}
-          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          image-ref: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: 1
-          version: v0.77.0
-      - name: Scan the published arm64 image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        env:
-          TRIVY_IMAGE_SRC: remote
-          TRIVY_PLATFORM: linux/arm64
-          TRIVY_USERNAME: ${{ github.actor }}
-          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          image-ref: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: 1
-          version: v0.77.0
+      - name: Push the checked images
+        run: bash gateway/ci/evidence.sh publish ghcr.io/slidict/wip-egress-gateway images
       - name: Report the verified reference to pin
+        run: |
+          printf 'Verified reference to pin\n\n`%s`\n' "$(jq -r .reference evidence/published.json)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the publication evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gateway-evidence-publish-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 90
+
+  deployment-status:
+    needs: [deployment, build, publish]
+    if: always() && needs.deployment.outputs.id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Close the gateway deployment
         env:
-          IMAGE_REF: ghcr.io/slidict/wip-egress-gateway@${{ steps.image.outputs.digest }}
-        run: printf 'Verified reference to pin\n\n`%s`\n' "$IMAGE_REF" >> "$GITHUB_STEP_SUMMARY"
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: bash gateway/ci/deployment.sh finish "${{ needs.deployment.outputs.id }}"
 
   scan-pinned:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
