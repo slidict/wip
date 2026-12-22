@@ -1,0 +1,46 @@
+name: Egress gateway deployment recovery
+
+on:
+  workflow_run:
+    workflows: ['Egress gateway']
+    types: [in_progress, completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+  deployments: write
+
+# A fast cancellation can arrive while the retry deployment is being created.
+concurrency:
+  group: gateway-deployment-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  track:
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/egress-gateway.yml' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+      (github.event.action == 'completed' || github.event.workflow_run.run_attempt > 1)
+    runs-on: ubuntu-latest
+    env:
+      PUBLICATION_RUN: ${{ github.event.workflow_run.id }}
+      PUBLICATION_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      PUBLICATION_SHA: ${{ github.event.workflow_run.head_sha }}
+      PUBLICATION_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+    steps:
+      # Only run the default branch's code. No artifacts from the triggering run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Create the deployment for a retry
+        if: github.event.action == 'in_progress'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash gateway/ci/deployment.sh retry
+      - name: Close a cancelled or unfinished deployment
+        if: github.event.action == 'completed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash gateway/ci/deployment.sh recover

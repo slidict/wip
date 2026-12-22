@@ -4,11 +4,23 @@ set -euo pipefail
 
 : "${EVIDENCE:=evidence}"
 
-# Installed packages, transitive ones included, as "name<TAB>version" lines.
+# Read the installed database, including transitive dependencies. Human-readable
+# apk info output can omit versions. Reject incomplete inventories.
 packages() {
-    local image=$1 arch=$2 list
-    list=$(docker run --rm --platform "linux/$arch" --network none --entrypoint apk "$image" info -v)
-    sed -E 's/^(.+)-([^-]+-r[0-9]+)$/\1\t\2/' <<< "$list" | LC_ALL=C sort
+    local image=$1 arch=$2
+    docker run --rm --platform "linux/$arch" --network none --entrypoint cat "$image" /lib/apk/db/installed |
+        awk -v RS='' -F '\n' -v OFS='\t' '
+            {
+                name = version = ""
+                for (i = 1; i <= NF; i++) {
+                    if ($i ~ /^P:/) name = substr($i, 3)
+                    if ($i ~ /^V:/) version = substr($i, 3)
+                }
+                if (!name || !version) exit 1
+                print name, version
+            }
+            END { if (!NR) exit 1 }
+        ' | LC_ALL=C sort
 }
 
 # Lines of "added|changed|removed<TAB>name<TAB>old<TAB>new".
@@ -25,24 +37,82 @@ base_ref() {
     awk 'toupper($1) == "FROM" { print $2; exit }'
 }
 
+record_base() {
+    local ref=$1 arch=$2 out=$3 source
+    if [[ ! $ref =~ @sha256:[[:xdigit:]]{64}$ ]]; then
+        echo "::error::Expected a digest-pinned base image, got $ref" >&2
+        return 1
+    fi
+    source=${ref%@*}
+    if [[ ${source##*/} == *:* ]]; then source=${source%:*}; fi
+    if [[ $source != */* ]]; then source=docker.io/library/$source; fi
+    # Keep the upstream annotations as well as the repository and pinned digests.
+    skopeo inspect --raw "docker://$source@${ref#*@}" > "$out-upstream-index.json"
+    printf '%s  %s\n' "${ref##*:}" "$out-upstream-index.json" | sha256sum --check
+    jq -e --arg ref "$ref" --arg source "$source" --arg arch "$arch" '
+        [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)]
+        | if length != 1 or (.[0].digest | test("^sha256:[0-9a-f]{64}$") | not)
+          then error("expected one linux/\($arch) manifest in \($ref)") else
+          {reference: $ref, source: $source, index_digest: ($ref | split("@")[1]),
+           platform: "linux/\($arch)", platform_digest: .[0].digest,
+           annotations: (.[0].annotations // {})} end' "$out-upstream-index.json" > "$out.json"
+}
+
+# Check the complete single-platform OCI layout before scanning or pushing.
+verify() {
+    local layout=$1 arch=$2 expected=$3 manifest config
+    manifest=$(jq -er 'select(.manifests | length == 1) | .manifests[0].digest' "$layout/index.json")
+    if [[ ! $manifest =~ ^sha256:[0-9a-f]{64}$ || $manifest != "$expected" ]]; then
+        echo "::error::linux/$arch: expected $expected, got $manifest" >&2
+        return 1
+    fi
+    local blob=$layout/blobs/sha256/${manifest#*:}
+    printf '%s  %s\n' "${manifest#*:}" "$blob" | sha256sum --check
+    jq -er '(.config.digest, .layers[].digest)
+        | if test("^sha256:[0-9a-f]{64}$") then ltrimstr("sha256:") | "\(.)  blobs/sha256/\(.)"
+          else error("invalid blob digest") end' "$blob" |
+        (cd "$layout" && sha256sum --check)
+    config=$(jq -er '.config.digest' "$blob")
+    jq -e --arg arch "$arch" '.os == "linux" and .architecture == $arch' \
+        "$layout/blobs/sha256/${config#*:}" > /dev/null
+    cp "$blob" "$EVIDENCE/manifest-$arch.json"
+}
+
 image() {
-    local image=$1 arch=$2 id
+    local image=$1 arch=$2 id digest config
     mkdir -p "$EVIDENCE"
-    id=$(docker image inspect --format '{{.Id}}' "$image")
+    digest=$(jq -er '.manifests[0].digest' image/index.json)
+    verify image "$arch" "$digest"
+    # Only the native smoke test and package inventory need a Docker daemon.
+    skopeo copy oci:image "docker-daemon:$image"
+    # Docker can change the manifest media type on import. Check the
+    # uncompressed filesystem layers and the gateway entrypoint it will run.
+    config=$(jq -er '.config.digest' "$EVIDENCE/manifest-$arch.json")
+    id=$(docker image inspect "$image" |
+        jq -er --slurpfile config "image/blobs/sha256/${config#*:}" '
+            .[0] | if .RootFS.Layers == $config[0].rootfs.diff_ids and
+                      .Config.Entrypoint == $config[0].config.Entrypoint
+                   then .Id else error("Docker imported a different gateway image") end')
     printf '%s\n' "$id" > "$EVIDENCE/image-id.txt"
+    printf '%s=%s\n' "$arch" "$digest" >> "$GITHUB_OUTPUT"
     packages "$image" "$arch" > "$EVIDENCE/packages.tsv"
+    docker run --rm --platform "linux/$arch" --network none --entrypoint cat "$image" \
+        /etc/apk/repositories > "$EVIDENCE/apk-repositories.txt"
+    test -s "$EVIDENCE/apk-repositories.txt"
+    record_base "$(base_ref < gateway/Dockerfile)" "$arch" "$EVIDENCE/base"
     jq -n --arg commit "$GITHUB_SHA" --arg head "${HEAD_SHA:-$GITHUB_SHA}" \
-        --arg platform "linux/$arch" --arg id "$id" \
-        --arg base "$(base_ref < gateway/Dockerfile)" \
-        '{commit: $commit, head_commit: $head, platform: $platform, image_id: $id, base_image: $base}' \
+        --arg platform "linux/$arch" --arg id "$id" --arg digest "$digest" \
+        --slurpfile base "$EVIDENCE/base.json" \
+        '{commit: $commit, head_commit: $head, platform: $platform, image_id: $id,
+          manifest_digest: $digest, base_image: $base[0].reference, base_platform_digest: $base[0].platform_digest}' \
         > "$EVIDENCE/image.json"
 }
 
-# On a pull request that changes the base image, compare the base branch with the head.
-# HEAD is the pull request merge commit, so HEAD^1 is the base branch side.
+# Compare the PR merge commit with its first parent, or a push with the
+# previous main tip (which can be several commits behind).
 base_change() {
-    local image=$1 arch=$2 old new side ref out work
-    old=$(git show HEAD^1:gateway/Dockerfile | base_ref)
+    local arch=$1 before=${BEFORE_SHA:-HEAD^1} old new out work
+    old=$(git show "$before:gateway/Dockerfile" | base_ref)
     new=$(base_ref < gateway/Dockerfile)
     if [[ $old == "$new" ]]; then
         echo 'The base image is unchanged.'
@@ -51,77 +121,62 @@ base_change() {
 
     out=$EVIDENCE/base-change
     mkdir -p "$out"
-    for side in old new; do
-        ref=${!side}
-        # The raw index keeps the upstream annotations (source, revision, version).
-        docker buildx imagetools inspect --raw "$ref" > "$out/$side-upstream-index.json"
-        jq -n --arg ref "$ref" --arg arch "$arch" \
-            --slurpfile index "$out/$side-upstream-index.json" '
-            [$index[0].manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)][0]
-                as $m
-            | if $m == null then error("no linux/\($arch) manifest in \($ref)") else
-              {reference: $ref, index_digest: ($ref | split("@")[1]),
-               platform: "linux/\($arch)", platform_digest: $m.digest,
-               annotations: ($m.annotations // {})} end' > "$out/$side.json"
-        packages "$ref" "$arch" > "$out/$side-base-packages.tsv"
-    done
-    git rev-parse HEAD^1 > "$out/base-commit.txt"
+    record_base "$old" "$arch" "$out/old"
+    cp "$EVIDENCE/base.json" "$out/new.json"
+    cp "$EVIDENCE/base-upstream-index.json" "$out/new-upstream-index.json"
+    packages "$old" "$arch" > "$out/old-base-packages.tsv"
+    packages "$new" "$arch" > "$out/new-base-packages.tsv"
+    git rev-parse "$before" > "$out/base-commit.txt"
     package_diff "$out/old-base-packages.tsv" "$out/new-base-packages.tsv" > "$out/base-packages.diff.tsv"
 
-    # Also build the gateway as the base branch has it, against today's APK repositories.
+    # Also build the previous gateway against today's APK repositories.
     work=$(mktemp -d)
-    git archive HEAD^1 gateway | tar -x -C "$work"
+    git archive "$before" gateway | tar -x -C "$work"
     docker buildx build --load --provenance=false --sbom=false --platform "linux/$arch" \
         --tag wip-egress-gateway:base "$work/gateway"
     packages wip-egress-gateway:base "$arch" > "$out/old-gateway-packages.tsv"
-    packages "$image" "$arch" > "$out/new-gateway-packages.tsv"
+    cp "$EVIDENCE/packages.tsv" "$out/new-gateway-packages.tsv"
     package_diff "$out/old-gateway-packages.tsv" "$out/new-gateway-packages.tsv" \
         > "$out/gateway-packages.diff.tsv"
     rm -rf "$work"
 }
 
-# Push the loaded, already checked images and join them into one index.
-publish() {
-    local repository=$1 images=$2 arch tag tested manifest digest config
-    local -a refs=()
-    mkdir -p "$EVIDENCE"
-    for arch in amd64 arm64; do
-        docker load --input "$images/$arch/image.tar"
-        tested=$(cat "$images/$arch/image-id.txt")
-        tag=$repository:sha-$GITHUB_SHA-$arch
-        docker tag "wip-egress-gateway:test-$arch" "$tag"
-        docker push "$tag"
-        digest=$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')
-        manifest=$(docker buildx imagetools inspect --raw "$repository@$digest")
-        config=$(jq -r '.config.digest // empty' <<< "$manifest")
-        # The image ID is the config digest, or the manifest digest with the containerd store.
-        if [[ $tested != "$config" && $tested != "$digest" ]]; then
-            echo "::error::linux/$arch: the pushed image is not the tested image ($tested)."
-            return 1
-        fi
-        printf '%s\n' "$manifest" > "$EVIDENCE/manifest-$arch.json"
-        refs+=("$repository@$digest")
-    done
+findings() {
+    jq -r --arg arch "$1" '.Results[]?.Vulnerabilities[]? |
+        "::error::linux/\($arch): \(.VulnerabilityID) \(.Severity) \(.PkgName) \(.InstalledVersion), fixed in \(.FixedVersion)"' "$2"
+}
 
-    tag=$repository:sha-$GITHUB_SHA
-    docker buildx imagetools create --tag "$tag" "${refs[@]}"
-    digest=$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')
-    docker buildx imagetools inspect --raw "$repository@$digest" > "$EVIDENCE/index.json"
-    jq -e --arg amd64 "${refs[0]#*@}" --arg arm64 "${refs[1]#*@}" '
-        [.manifests[] | "\(.platform.architecture) \(.digest)"] | sort
-            == ["amd64 \($amd64)", "arm64 \($arm64)"]' "$EVIDENCE/index.json" > /dev/null
+push_platform() {
+    local arch=$2 digest=$3 tag=$1:sha-$GITHUB_SHA-$2
+    skopeo copy --preserve-digests "oci:images/$arch" "docker://$tag"
+    skopeo inspect --raw "docker://$tag" > "$EVIDENCE/pushed-$arch.json"
+    printf '%s  %s\n' "${digest#*:}" "$EVIDENCE/pushed-$arch.json" | sha256sum --check
+}
+
+publish_index() {
+    local repository=$1 amd64=$2 arm64=$3 tag=$1:sha-$GITHUB_SHA digest
+    docker buildx imagetools create --tag "$tag" "$repository@$amd64" "$repository@$arm64"
+    skopeo inspect --raw "docker://$tag" > "$EVIDENCE/index.json"
+    digest=$(sha256sum "$EVIDENCE/index.json")
+    digest=sha256:${digest%% *}
+    jq -e --arg amd64 "$amd64" --arg arm64 "$arm64" '
+        [.manifests[] | "\(.platform.os)/\(.platform.architecture) \(.digest)"] | sort
+            == ["linux/amd64 \($amd64)", "linux/arm64 \($arm64)"]' "$EVIDENCE/index.json" > /dev/null
     jq -n --arg commit "$GITHUB_SHA" --arg reference "$repository@$digest" \
-        --arg index "$digest" --arg amd64 "${refs[0]#*@}" --arg arm64 "${refs[1]#*@}" \
+        --arg index "$digest" --arg amd64 "$amd64" --arg arm64 "$arm64" \
         '{commit: $commit, reference: $reference, index_digest: $index,
           platform_digests: {"linux/amd64": $amd64, "linux/arm64": $arm64}}' \
         > "$EVIDENCE/published.json"
 }
 
-command=${1:?usage: evidence.sh image|base-change|publish ARGS}
+command=${1:?usage: evidence.sh image|base-change|verify|findings|push|index ARGS}
 shift
 case $command in
     image) image "$@" ;;
     base-change) base_change "$@" ;;
-    publish) publish "$@" ;;
+    verify) verify "$@" ;;
+    findings) findings "$@" ;;
+    push) push_platform "$@" ;;
+    index) publish_index "$@" ;;
     *) echo "unknown command: $command" >&2; exit 2 ;;
 esac
