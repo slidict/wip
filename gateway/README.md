@@ -20,7 +20,28 @@ The entrypoint validates the inputs, finds and renames the two interfaces, drops
 
 After exposure and each refresh, the entrypoint replaces `/run/wip-egress/state` atomically. The file contains `status=active|blocked`, `discovery=enabled|disabled`, `public=<space-separated addresses>`, and `updated=<epoch seconds>`. With discovery disabled, status is active and the public address list is empty.
 
-The egress gateway workflow builds and scans the amd64 and arm64 images and smoke-tests amd64. Publishing from `main` creates a multi-platform image tagged `sha-<full commit SHA>`. Pin the digest reference printed in the workflow summary. The scheduled scan checks the image pinned in wip's source.
+## Checks and publishing
+
+The egress gateway workflow checks pull requests and pushes to `main` that change `gateway/**` or the gateway workflows. It also checks merge queue candidates for `main` and manual dispatches. Each platform builds, smoke-tests and runs Trivy on a native runner. The checks are `build (amd64)` on `ubuntu-latest` and `build (arm64)` on `ubuntu-24.04-arm`. Fixable HIGH and CRITICAL findings or missing evidence fail the check. Requiring both checks for the candidate before approval and merge depends on the external approval and repository rules.
+
+Only a matching push to `main` or a dispatch on `main` publishes. The build exports one OCI image per platform. Skopeo imports it into Docker for the smoke test and inventory. Trivy scans the OCI image directly. The publish job checks both downloaded manifests against the build outputs, verifies their configs and layers, then scans with a fresh vulnerability database before pushing either image. Skopeo preserves the manifest digests. The job checks the published platform manifests and the two entries in the final index.
+
+The index tag is `sha-<full commit SHA>`. The platform tags add `-amd64` or `-arm64`. Pin the digest reference printed in the workflow summary. The scheduled scan checks the image pinned in wip's source.
+
+Each publication attempt has a GitHub Deployment for its commit in the `gateway` environment. It succeeds only after both platforms pass and the index is published. A failure, cancellation or skipped publish results in `failure` or `error`. Failures link to the failing job when its details are available. The companion deployment recovery workflow handles retries and closes unfinished deployments after the run ends, including cancellations that interrupt the status job.
+
+### Evidence
+
+| Artifact | Contents |
+| --- | --- |
+| `gateway-evidence-<arch>-<attempt>` | Commit, PR head, image ID and manifest digest (`image.json`), manifest, base index and platform digest, APK repositories and installed packages, CycloneDX SBOM, Trivy result, smoke log and outcomes (`result.json`) |
+| `gateway-evidence-publish-<attempt>` | Candidate commit and digests, pre-publication Trivy results, manifests and published index reference (`published.json`) |
+
+Pull requests push nothing. Their individual platform manifests have digests before publication. The combined index is created at publication. When the base changes, `base-change/` records the old and new upstream repositories (currently `docker.io/library/alpine`), raw indexes, platform digests and annotations. It includes full package differences for both the bases and the final gateway images. The comparison uses the PR or merge queue base, the previous branch tip for a push (the first parent if that tip is no longer available, for example after a force push), or the selected commit’s first parent for a manual dispatch. It rebuilds that tree against live APK repositories. The inventory of an earlier deployment can differ.
+
+Evidence is kept for up to 90 days, subject to the repository's retention limit. The OCI images used to transfer checked builds to the publish job are kept for seven days.
+
+Run `bash gateway/test/ci.sh` to test the scripts offline with Git, jq and simulated Docker, Skopeo and GitHub responses.
 
 ## Updates
 
