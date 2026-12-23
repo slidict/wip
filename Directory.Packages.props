@@ -7,7 +7,7 @@
 
   <ItemGroup>
     <PackageVersion Include="System.CommandLine" Version="3.0.1" />
-    <PackageVersion Include="YamlDotNet" Version="18.1.1" />
+    <PackageVersion Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
 
   <ItemGroup Label="Test">
