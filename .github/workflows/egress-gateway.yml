@@ -94,7 +94,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash gateway/ci/evidence.sh image wip-egress-gateway:test-${{ matrix.arch }} ${{ matrix.arch }}
       - name: Record the base image change
-        if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'merge_group'
+        # Dispatches have no event base SHA. Compare the selected commit to its first parent.
         env:
           BEFORE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: bash gateway/ci/evidence.sh base-change ${{ matrix.arch }}
@@ -214,6 +214,7 @@ jobs:
       - name: Verify the checked amd64 manifest and layers
         run: bash gateway/ci/evidence.sh verify images/amd64 amd64 "$AMD64"
       - name: Verify the checked arm64 manifest and layers
+        id: verify_arm64
         run: bash gateway/ci/evidence.sh verify images/arm64 arm64 "$ARM64"
       # The images are not rebuilt. Scan them again with a fresh database before pushing.
       - name: Trivy scan amd64 before publishing
@@ -232,7 +233,7 @@ jobs:
           version: v0.77.0
       - name: Trivy scan arm64 before publishing
         id: arm64_scan
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.verify_arm64.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           TRIVY_PLATFORM: linux/arm64

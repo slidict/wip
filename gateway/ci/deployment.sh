@@ -92,8 +92,9 @@ finish() {
         details=$(gh api --paginate "$jobs" | jq -sc '
             [.[].jobs[] | select(.name == "deployment" or (.name | startswith("build (")) or .name == "publish")
              | select(.conclusion != "success" and .conclusion != null)
+             | [.steps[]? | select(.conclusion == "failure" or .conclusion == "cancelled") | .name] as $failed
              | {url: .html_url, skipped: (.conclusion == "skipped"),
-                reason: "\(.name): \([.steps[]? | select(.conclusion == "failure" or .conclusion == "cancelled") | .name][0] // .conclusion)"}]
+                reason: "\(.name): \(if $failed == [] then .conclusion else $failed | join(", ") end)"}]
             | sort_by(.skipped)') || details='[]'
         if [[ -n $details && $details != '[]' ]]; then
             url=$(jq -r --arg run "$run_url" '.[0].url // $run' <<< "$details")
@@ -120,11 +121,13 @@ recover() {
     if [[ -n $id ]]; then
         state=$(gh api "$deployments/$id/statuses" --jq '.[0].state')
     else
-        # Checkout or cancellation may have interrupted creation itself.
-        # Ignore attempts that only reran an unrelated job.
-        jobs_json=$(gh api --paginate "$jobs")
-        jq -se 'any(.[].jobs[]; (.name == "deployment" or (.name | startswith("build (")) or .name == "publish")
-            and (.conclusion == "cancelled" or .conclusion == "failure"))' <<< "$jobs_json" > /dev/null || return 0
+        # A main publication can be cancelled before GitHub lists any jobs.
+        # Only retries can be limited to the pinned scan or status job.
+        if [[ $attempt != 1 ]]; then
+            jobs_json=$(gh api --paginate "$jobs")
+            jq -se 'any(.[].jobs[]; .name == "deployment" or (.name | startswith("build (")) or .name == "publish")' \
+                <<< "$jobs_json" > /dev/null || return 0
+        fi
         id=$(create_deployment)
     fi
     if [[ $PUBLICATION_CONCLUSION == cancelled ]]; then

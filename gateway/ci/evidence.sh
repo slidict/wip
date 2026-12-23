@@ -86,12 +86,15 @@ image() {
     # Only the native smoke test and package inventory need a Docker daemon.
     skopeo copy oci:image "docker-daemon:$image"
     # Docker can change the manifest media type on import. Check the
-    # uncompressed filesystem layers and the gateway entrypoint it will run.
+    # uncompressed filesystem layers and the settings used to run the gateway.
     config=$(jq -er '.config.digest' "$EVIDENCE/manifest-$arch.json")
     id=$(docker image inspect "$image" |
         jq -er --slurpfile config "image/blobs/sha256/${config#*:}" '
+            def runtime:
+                {Entrypoint, Cmd: (.Cmd // []), Env: (.Env // []),
+                 User: (.User // ""), WorkingDir: (.WorkingDir // "")};
             .[0] | if .RootFS.Layers == $config[0].rootfs.diff_ids and
-                      .Config.Entrypoint == $config[0].config.Entrypoint
+                      (.Config | runtime) == ($config[0].config | runtime)
                    then .Id else error("Docker imported a different gateway image") end')
     printf '%s\n' "$id" > "$EVIDENCE/image-id.txt"
     printf '%s=%s\n' "$arch" "$digest" >> "$GITHUB_OUTPUT"

@@ -23,7 +23,9 @@ digest() {
 
 docker() {
     case "$*" in
-        'image inspect '*) echo '[{"Id":"local-id","RootFS":{"Layers":["layer"]},"Config":{"Entrypoint":["gateway"]}}]' ;;
+        'image inspect '*)
+            jq -n --arg user "${IMPORTED_USER:-0}" '[{Id:"local-id", RootFS:{Layers:["layer"]},
+                Config:{Entrypoint:["gateway"], User:$user, Cmd:null}}]' ;;
         'run '*'/etc/apk/repositories') echo 'https://example.test/alpine/main' ;;
         'run '*'/lib/apk/db/installed')
             if [[ ${MISSING_VERSION:-} == yes ]]; then
@@ -70,7 +72,7 @@ for arch in amd64 arm64; do
     blobs=image/blobs/sha256
     mkdir -p "$blobs"
     jq -n --arg arch "$arch" '{os:"linux", architecture:$arch, rootfs:{diff_ids:["layer"]},
-        config:{Entrypoint:["gateway"]}}' > config
+        config:{Entrypoint:["gateway"], User:"0"}}' > config
     config=$(digest config)
     mv config "$blobs/${config#*:}"
     echo "layer-$arch" > layer
@@ -93,6 +95,8 @@ for arch in amd64 arm64; do
 done
 
 cp -r images/arm64 image
+IMPORTED_USER=1000 reject bash "$ci/evidence.sh" image gateway:test-arm64 arm64
+grep -F 'Docker imported a different gateway image' failure.log
 MISSING_VERSION=yes reject bash "$ci/evidence.sh" image gateway:test-arm64 arm64
 echo 'FROM alpine:new' > gateway/Dockerfile
 reject bash "$ci/evidence.sh" image gateway:test-arm64 arm64
@@ -149,6 +153,37 @@ rm status
 PUBLICATION_CONCLUSION=failure bash "$ci/deployment.sh" recover
 grep -Fx 'state=failure' status
 grep -Fx 'log_url=https://github.test/failed' status
+# Both pre-publication scans can fail in the same job.
+cat > jobs <<'JSON'
+{"jobs":[{"name":"publish","conclusion":"failure","html_url":"https://github.test/publish",
+ "steps":[{"name":"Trivy scan amd64 before publishing","conclusion":"failure"},
+          {"name":"Trivy scan arm64 before publishing","conclusion":"failure"}]}]}
+JSON
+PUBLISH_RESULT=failure bash "$ci/deployment.sh" finish
+grep -Fx 'log_url=https://github.test/publish' status
+grep -F 'Trivy scan amd64 before publishing, Trivy scan arm64 before publishing' status
+
+# An initial publication can be cancelled before even the deployment job starts.
+mv deployments saved-deployments
+echo '[]' > deployments
+echo '{"jobs":[]}' > jobs
+rm status request
+PUBLICATION_CONCLUSION=cancelled bash "$ci/deployment.sh" recover
+grep -Fx 'state=error' status
+grep -Fx 'log_url=https://github.test/org/repo/actions/runs/11/attempts/1' status
+jq -e '.payload.attempt == "1"' request
+mv saved-deployments deployments
+
+# A skipped publication still needs a red deployment, but unrelated reruns do not.
+echo '{"jobs":[{"name":"publish","conclusion":"skipped"}]}' > jobs
+PUBLICATION_ATTEMPT=3 PUBLICATION_CONCLUSION=success bash "$ci/deployment.sh" recover
+grep -Fx 'description=publish: skipped' status
+grep -Fx 'state=error' status
+rm status request
+echo '{"jobs":[{"name":"scan-pinned (arm64)","conclusion":"cancelled"},{"name":"deployment-status","conclusion":"skipped"}]}' > jobs
+PUBLICATION_ATTEMPT=3 PUBLICATION_CONCLUSION=cancelled bash "$ci/deployment.sh" recover
+[[ ! -e request && ! -e status ]]
+
 echo '{"jobs":[{"name":"deployment","conclusion":"cancelled"}]}' > jobs
 PUBLICATION_ATTEMPT=3 PUBLICATION_CONCLUSION=cancelled bash "$ci/deployment.sh" recover
 grep -Fx 'state=error' status
