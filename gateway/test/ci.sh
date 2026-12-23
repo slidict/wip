@@ -94,6 +94,16 @@ for arch in amd64 arm64; do
     bash "$ci/evidence.sh" push registry.test/gateway "$arch" "$manifest"
 done
 
+# After a force push, the previous tip is not fetched. Fall back to the first parent.
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.test
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.test
+parent=$(git commit-tree "$BEFORE_SHA" -m old)
+git add gateway
+git update-ref HEAD "$(git commit-tree "$(git write-tree)" -p "$parent" -m new)"
+rm -r evidence/base-change
+BEFORE_SHA=$(printf '1%.0s' {1..40}) bash "$ci/evidence.sh" base-change arm64
+grep -Fx "$parent" evidence/base-change/base-commit.txt
+
 cp -r images/arm64 image
 IMPORTED_USER=1000 reject bash "$ci/evidence.sh" image gateway:test-arm64 arm64
 grep -F 'Docker imported a different gateway image' failure.log
@@ -195,7 +205,11 @@ export PUBLICATION_ATTEMPT=2
 bash "$ci/deployment.sh" wait
 bash "$ci/deployment.sh" finish
 grep -Fx 'repos/org/repo/deployments/24/statuses' status
+# Cancelling the run after the status job finished keeps the final state.
+rm status
 PUBLICATION_CONCLUSION=cancelled LAST_STATUS=success bash "$ci/deployment.sh" recover
+[[ ! -e status ]]
+PUBLICATION_CONCLUSION=cancelled bash "$ci/deployment.sh" recover
 grep -Fx 'state=error' status
 echo '{"jobs":[{"name":"publish","conclusion":"success"}]}' > jobs
 PUBLICATION_CONCLUSION=success bash "$ci/deployment.sh" recover

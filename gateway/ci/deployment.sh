@@ -60,7 +60,8 @@ retry() {
 
 wait_for_deployment() {
     local id i
-    for ((i=0; i<30; i++)); do
+    # The companion workflow can queue for a while before creating the deployment.
+    for ((i=0; i<120; i++)); do
         id=$(find_id)
         if [[ -n $id ]] && [[ $(gh api "$deployments/$id/statuses" --jq '.[0].state') == in_progress ]]; then
             return
@@ -130,10 +131,14 @@ recover() {
         fi
         id=$(create_deployment)
     fi
+    # A final state was posted by the status job. Cancelling a job that runs
+    # after it, such as the pinned scan, does not undo a finished publication.
+    case $state in
+        success|failure|error|inactive) return 0 ;;
+    esac
     if [[ $PUBLICATION_CONCLUSION == cancelled ]]; then
-        [[ $state != error ]] || return 0
         BUILD_RESULT=cancelled PUBLISH_RESULT=cancelled finish "$id"
-    elif [[ $state != success && $state != failure && $state != error && $state != inactive ]]; then
+    else
         # A successful publish requires both builds, even on a publish-only retry.
         jobs_json=$(gh api --paginate "$jobs") || jobs_json=
         PUBLISH_RESULT=$(jq -sr '[.[].jobs[] | select(.name == "publish")][0].conclusion // "unknown"' <<< "$jobs_json")

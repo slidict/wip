@@ -115,6 +115,11 @@ image() {
 # previous main tip (which can be several commits behind).
 base_change() {
     local arch=$1 before=${BEFORE_SHA:-HEAD^1} old new out work
+    # A force push or a new branch reports a previous tip that is not fetched.
+    if ! git cat-file -e "$before" 2> /dev/null; then
+        echo "::warning::$before is not available. Comparing with the first parent instead."
+        before=HEAD^1
+    fi
     old=$(git show "$before:gateway/Dockerfile" | base_ref)
     new=$(base_ref < gateway/Dockerfile)
     if [[ $old == "$new" ]]; then
