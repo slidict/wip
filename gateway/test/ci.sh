@@ -131,6 +131,65 @@ reject bash "$ci/evidence.sh" verify images/arm64 arm64 "$arm64"
 echo changed >> remote-arm64
 reject bash "$ci/evidence.sh" push registry.test/gateway arm64 "$arm64"
 
+# The aggregate check accepts complete passing evidence for both platforms only.
+platform_evidence() {
+    local dir=collected/gateway-evidence-$1-$2 manifest
+    mkdir -p "$dir"
+    echo "{\"arch\":\"$1\"}" > "$dir/manifest-$1.json"
+    manifest=$(digest "$dir/manifest-$1.json")
+    jq -n --arg platform "linux/$1" --arg digest "$manifest" '{commit: "abc", head_commit: "head",
+        platform: $platform, image_id: "local-id", manifest_digest: $digest,
+        base_image: "alpine@sha256:base", base_platform_digest: "sha256:platform"}' > "$dir/image.json"
+    jq -n --arg platform "linux/$1" '{commit: "abc", platform: $platform,
+        build: "success", smoke_test: "success", trivy: "success", job: "success"}' > "$dir/result.json"
+    for file in image-id.txt packages.tsv apk-repositories.txt base.json base-upstream-index.json smoke.log; do
+        echo x > "$dir/$file"
+    done
+    echo '{"bomFormat":"CycloneDX","components":[{}]}' > "$dir/sbom.cdx.json"
+    echo '{"Metadata":{"OS":{"Family":"alpine"}}}' > "$dir/trivy.json"
+}
+rm -rf evidence
+export BUILD_RESULT=success HEAD_SHA=head
+platform_evidence amd64 1
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'linux/arm64: no evidence' failure.log
+jq -e '.passed == false and .problems == ["linux/arm64: no evidence"]' evidence/summary.json
+# A rerun of one platform leaves the other platform's evidence from an earlier attempt.
+platform_evidence arm64 1
+jq '.smoke_test = "failure"' collected/gateway-evidence-arm64-1/result.json > result
+mv result collected/gateway-evidence-arm64-1/result.json
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'result.json does not record a pass' failure.log
+platform_evidence arm64 2
+mkdir -p collected/gateway-evidence-publish-1 collected/gateway-evidence-summary-1
+bash "$ci/evidence.sh" aggregate collected
+jq -e '.passed and .commit == "abc" and .head_commit == "head" and
+    ([.platforms[].artifact] == ["gateway-evidence-amd64-1", "gateway-evidence-arm64-2"])' evidence/summary.json
+grep -F 'amd64 and arm64 passed' "$GITHUB_STEP_SUMMARY"
+BUILD_RESULT=failure reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'build: failure' failure.log
+HEAD_SHA=other reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'image.json does not match this candidate' failure.log
+GITHUB_SHA=other reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'result.json does not record a pass for other' failure.log
+rm collected/gateway-evidence-arm64-2/smoke.log
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'missing smoke.log' failure.log
+platform_evidence arm64 2
+echo '{"arch":"changed"}' > collected/gateway-evidence-arm64-2/manifest-arm64.json
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'linux/arm64: manifest does not match' failure.log
+platform_evidence arm64 2
+mkdir collected/gateway-evidence-arm64-2/base-change
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'missing base-change/old.json' failure.log
+rm -r collected/gateway-evidence-arm64-2/base-change
+jq '.base_image = "alpine@sha256:other"' collected/gateway-evidence-arm64-2/image.json > image.json
+mv image.json collected/gateway-evidence-arm64-2/image.json
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'linux/arm64: different base image' failure.log
+unset BUILD_RESULT HEAD_SHA
+
 gh() {
     case "$*" in
         *'POST repos/org/repo/deployments --input -'*) cat > request; echo 23 ;;
@@ -201,6 +260,20 @@ jq -e '.payload.attempt == "3"' request
 echo '{"jobs":[]}' > jobs
 PUBLISH_RESULT=skipped bash "$ci/deployment.sh" finish
 grep -Fx 'state=error' status
+# Incomplete evidence stops the publication and fails the deployment.
+EVIDENCE_RESULT=failure PUBLISH_RESULT=skipped bash "$ci/deployment.sh" finish
+grep -Fx 'state=failure' status
+grep -Fx 'description=build: success; evidence: failure; publish: skipped' status
+cat > jobs <<'JSON'
+{"jobs":[{"name":"publish","conclusion":"skipped","html_url":"https://github.test/skipped"},
+{"name":"gateway evidence","conclusion":"failure","html_url":"https://github.test/evidence",
+ "steps":[{"name":"Check both platforms","conclusion":"failure"}]}]}
+JSON
+PUBLICATION_CONCLUSION=failure bash "$ci/deployment.sh" recover
+grep -Fx 'state=failure' status
+grep -Fx 'log_url=https://github.test/evidence' status
+grep -F 'gateway evidence: Check both platforms' status
+echo '{"jobs":[]}' > jobs
 export PUBLICATION_ATTEMPT=2
 bash "$ci/deployment.sh" wait
 bash "$ci/deployment.sh" finish

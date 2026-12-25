@@ -45,7 +45,7 @@ retry() {
     local i id
     for ((i=0; i<30; i++)); do
         if gh api --paginate "$jobs" | jq -se '
-            any(.[].jobs[]; (.name == "deployment" or (.name | startswith("build (")) or .name == "publish")
+            any(.[].jobs[]; (.name == "deployment" or (.name | startswith("build (")) or .name == "gateway evidence" or .name == "publish")
                 and .status != "completed")' > /dev/null; then
             id=$(find_id)
             if [[ -z $id ]]; then create; fi
@@ -80,9 +80,9 @@ finish() {
     elif [[ $BUILD_RESULT == success && $PUBLISH_RESULT == success ]]; then
         state=success
         reasons='amd64 and arm64 passed all checks and were published'
-    elif [[ $BUILD_RESULT == failure || $PUBLISH_RESULT == failure ]]; then
+    elif [[ $BUILD_RESULT == failure || ${EVIDENCE_RESULT:-} == failure || $PUBLISH_RESULT == failure ]]; then
         state=failure
-        reasons="build: $BUILD_RESULT; publish: $PUBLISH_RESULT"
+        reasons="build: $BUILD_RESULT; evidence: ${EVIDENCE_RESULT:-unknown}; publish: $PUBLISH_RESULT"
     else
         state=error
         reasons="build: $BUILD_RESULT; publish: $PUBLISH_RESULT"
@@ -91,7 +91,7 @@ finish() {
         # Prefer the failing job over its skipped dependants. Failure to read
         # the diagnostics must not prevent posting the terminal state.
         details=$(gh api --paginate "$jobs" | jq -sc '
-            [.[].jobs[] | select(.name == "deployment" or (.name | startswith("build (")) or .name == "publish")
+            [.[].jobs[] | select(.name == "deployment" or (.name | startswith("build (")) or .name == "gateway evidence" or .name == "publish")
              | select(.conclusion != "success" and .conclusion != null)
              | [.steps[]? | select(.conclusion == "failure" or .conclusion == "cancelled") | .name] as $failed
              | {url: .html_url, skipped: (.conclusion == "skipped"),
@@ -126,7 +126,7 @@ recover() {
         # Only retries can be limited to the pinned scan or status job.
         if [[ $attempt != 1 ]]; then
             jobs_json=$(gh api --paginate "$jobs")
-            jq -se 'any(.[].jobs[]; .name == "deployment" or (.name | startswith("build (")) or .name == "publish")' \
+            jq -se 'any(.[].jobs[]; .name == "deployment" or (.name | startswith("build (")) or .name == "gateway evidence" or .name == "publish")' \
                 <<< "$jobs_json" > /dev/null || return 0
         fi
         id=$(create_deployment)
@@ -142,6 +142,7 @@ recover() {
         # A successful publish requires both builds, even on a publish-only retry.
         jobs_json=$(gh api --paginate "$jobs") || jobs_json=
         PUBLISH_RESULT=$(jq -sr '[.[].jobs[] | select(.name == "publish")][0].conclusion // "unknown"' <<< "$jobs_json")
+        EVIDENCE_RESULT=$(jq -sr '[.[].jobs[] | select(.name == "gateway evidence")][0].conclusion // "unknown"' <<< "$jobs_json")
         BUILD_RESULT=$(jq -sr '[.[].jobs[] | select(.name | startswith("build (")) | .conclusion]
             | if any(. == "failure") then "failure"
               elif any(. != "success") then "error"

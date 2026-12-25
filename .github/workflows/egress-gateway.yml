@@ -167,10 +167,45 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  # One check per candidate commit for approval and branch protection: both
+  # platforms passed and their evidence for this commit is complete.
+  evidence:
+    name: gateway evidence
+    needs: build
+    if: always() && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # Includes the evidence that earlier attempts left for jobs that were not rerun.
+      - name: Download the platform evidence
+        if: needs.build.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: gateway-evidence-*
+          path: collected
+      - name: Check both platforms
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash gateway/ci/evidence.sh aggregate collected
+      - name: Upload the evidence summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gateway-evidence-summary-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
+
   publish:
-    needs: [deployment, build]
+    needs: [deployment, build, evidence]
     if: >-
-      !cancelled() && needs.deployment.result == 'success' && needs.build.result == 'success'
+      !cancelled() && needs.deployment.result == 'success' && needs.build.result == 'success' &&
+      needs.evidence.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -280,7 +315,7 @@ jobs:
           retention-days: 90
 
   deployment-status:
-    needs: [deployment, build, publish]
+    needs: [deployment, build, evidence, publish]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
@@ -297,6 +332,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_RESULT: ${{ needs.build.result }}
+          EVIDENCE_RESULT: ${{ needs.evidence.result }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
           DEPLOYMENT_ID: ${{ needs.deployment.outputs.id }}
         run: bash gateway/ci/deployment.sh finish

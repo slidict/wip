@@ -177,7 +177,91 @@ publish_index() {
         > "$EVIDENCE/published.json"
 }
 
-command=${1:?usage: evidence.sh image|base-change|verify|findings|push|index ARGS}
+# One check for the candidate: both platforms passed and left complete evidence
+# for this commit. Partial reruns keep the evidence of jobs that were not rerun,
+# so use the latest attempt of each platform.
+aggregate() {
+    local collected=$1 arch candidate dir attempt latest base= problems=() summary=()
+    if [[ ${BUILD_RESULT:-} != success ]]; then
+        problems+=("build: ${BUILD_RESULT:-unknown}")
+    fi
+    for arch in amd64 arm64; do
+        dir= latest=0
+        for candidate in "$collected"/gateway-evidence-"$arch"-*; do
+            attempt=${candidate##*-}
+            if [[ -d $candidate && $attempt =~ ^[0-9]+$ ]] && ((attempt > latest)); then
+                latest=$attempt dir=$candidate
+            fi
+        done
+        if [[ -z $dir ]]; then
+            problems+=("linux/$arch: no evidence")
+            continue
+        fi
+        if ! check_platform "$dir" "$arch"; then
+            problems+=("linux/$arch: incomplete evidence in ${dir##*/}")
+            continue
+        fi
+        if [[ -n $base && $base != "$(jq -r .base_image "$dir/image.json")" ]]; then
+            problems+=("linux/$arch: different base image")
+        fi
+        base=$(jq -r .base_image "$dir/image.json")
+        summary+=("$(jq -c --arg artifact "${dir##*/}" '{platform, manifest_digest, image_id,
+            base_image, base_platform_digest, head_commit, artifact: $artifact}' "$dir/image.json")")
+    done
+    mkdir -p "$EVIDENCE"
+    printf '%s\n' "${summary[@]}" |
+        jq -s --arg commit "$GITHUB_SHA" --arg head "${HEAD_SHA:-$GITHUB_SHA}" \
+            --arg build "${BUILD_RESULT:-unknown}" --argjson ok "$((${#problems[@]} == 0))" \
+            '{commit: $commit, head_commit: $head, build: $build,
+              passed: ($ok == 1), problems: $ARGS.positional, platforms: .}' \
+            --args "${problems[@]}" > "$EVIDENCE/summary.json"
+    if ((${#problems[@]})); then
+        printf '::error::%s\n' "${problems[@]}"
+        printf -- '- %s\n' "${problems[@]}" >> "$GITHUB_STEP_SUMMARY"
+        return 1
+    fi
+    jq -r '"amd64 and arm64 passed with complete evidence for \(.commit)\n",
+        (.platforms[] | "- `\(.platform)`: `\(.manifest_digest)` (\(.artifact))")' \
+        "$EVIDENCE/summary.json" >> "$GITHUB_STEP_SUMMARY"
+}
+
+# Every outcome passed for this commit and every evidence file is present.
+check_platform() {
+    local dir=$1 arch=$2 file manifest
+    for file in result.json image.json image-id.txt "manifest-$arch.json" packages.tsv \
+        apk-repositories.txt base.json base-upstream-index.json sbom.cdx.json trivy.json smoke.log; do
+        if [[ ! -s $dir/$file ]]; then
+            echo "::error::linux/$arch: missing $file" >&2
+            return 1
+        fi
+    done
+    jq -e --arg commit "$GITHUB_SHA" --arg platform "linux/$arch" '
+        .commit == $commit and .platform == $platform and
+        ([.build, .smoke_test, .trivy, .job] | all(. == "success"))' "$dir/result.json" > /dev/null ||
+        { echo "::error::linux/$arch: result.json does not record a pass for $GITHUB_SHA" >&2; return 1; }
+    jq -e --arg commit "$GITHUB_SHA" --arg head "${HEAD_SHA:-$GITHUB_SHA}" --arg platform "linux/$arch" '
+        .commit == $commit and .head_commit == $head and .platform == $platform and
+        (.manifest_digest | test("^sha256:[0-9a-f]{64}$"))' "$dir/image.json" > /dev/null ||
+        { echo "::error::linux/$arch: image.json does not match this candidate" >&2; return 1; }
+    manifest=$(jq -r .manifest_digest "$dir/image.json")
+    printf '%s  %s\n' "${manifest#*:}" "$dir/manifest-$arch.json" | sha256sum --check --quiet ||
+        { echo "::error::linux/$arch: manifest does not match $manifest" >&2; return 1; }
+    jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' "$dir/sbom.cdx.json" > /dev/null &&
+        jq -e '.Metadata.OS.Family == "alpine"' "$dir/trivy.json" > /dev/null ||
+        { echo "::error::linux/$arch: invalid SBOM or Trivy result" >&2; return 1; }
+    # A base change must carry both inventories and their differences.
+    if [[ -d $dir/base-change ]]; then
+        for file in old.json new.json base-commit.txt base-packages.diff.tsv gateway-packages.diff.tsv \
+            old-base-packages.tsv new-base-packages.tsv old-gateway-packages.tsv new-gateway-packages.tsv; do
+            if [[ ! -e $dir/base-change/$file ]]; then
+                echo "::error::linux/$arch: missing base-change/$file" >&2
+                return 1
+            fi
+        done
+    fi
+}
+
+command=${1:?usage: evidence.sh image|base-change|verify|findings|push|index|aggregate ARGS}
 shift
 case $command in
     image) image "$@" ;;
@@ -186,5 +270,6 @@ case $command in
     findings) findings "$@" ;;
     push) push_platform "$@" ;;
     index) publish_index "$@" ;;
+    aggregate) aggregate "$@" ;;
     *) echo "unknown command: $command" >&2; exit 2 ;;
 esac
