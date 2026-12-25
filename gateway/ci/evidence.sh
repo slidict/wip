@@ -177,11 +177,55 @@ publish_index() {
         > "$EVIDENCE/published.json"
 }
 
+# Whether the candidate changes the gateway or its workflows, compared with the
+# PR or merge queue base or the previous branch tip. Dispatches always build.
+# When the base is unknown or not fetched, build rather than skip.
+changes() {
+    local base=${BEFORE_SHA:-} changed=true status=0
+    # Pathspecs instead of matching the printed names: git quotes names with
+    # non-ASCII or special characters, and a quoted gateway path would not match.
+    local paths=(gateway/ ':(glob).github/workflows/egress-gateway*.yml')
+    if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]; then
+        echo 'A manual dispatch always builds the gateway.'
+    elif [[ -z $base || $base =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}" 2> /dev/null; then
+        echo "::warning::The base ${base:-(none)} is not available. Building the gateway."
+    else
+        # Without rename detection, a file moved out of the gateway lists its old path too.
+        git diff --quiet --no-renames "$base" HEAD -- "${paths[@]}" || status=$?
+        case $status in
+            0)
+                changed=false
+                echo "No gateway files changed since $base."
+                ;;
+            1)
+                git diff --no-renames --name-only "$base" HEAD -- "${paths[@]}"
+                echo "Gateway files changed since $base."
+                ;;
+            *)
+                echo "::error::Could not compare $base with HEAD."
+                return "$status"
+                ;;
+        esac
+    fi
+    printf 'gateway=%s\n' "$changed" >> "$GITHUB_OUTPUT"
+}
+
 # One check for the candidate: both platforms passed and left complete evidence
 # for this commit. Partial reruns keep the evidence of jobs that were not rerun,
 # so use the latest attempt of each platform.
 aggregate() {
     local collected=$1 arch candidate dir attempt latest base= problems=() summary=()
+    mkdir -p "$EVIDENCE"
+    if [[ ${CHANGES_RESULT:-} == success && ${GATEWAY_CHANGED:-} == false ]]; then
+        jq -n --arg commit "$GITHUB_SHA" --arg head "${HEAD_SHA:-$GITHUB_SHA}" \
+            '{commit: $commit, head_commit: $head, gateway_changed: false, build: "skipped",
+              passed: true, problems: [], platforms: []}' > "$EVIDENCE/summary.json"
+        echo "No gateway changes in $GITHUB_SHA. Nothing to check." | tee -a "$GITHUB_STEP_SUMMARY"
+        return
+    fi
+    if [[ ${CHANGES_RESULT:-} != success || ${GATEWAY_CHANGED:-} != true ]]; then
+        problems+=("gateway changes: ${CHANGES_RESULT:-unknown}")
+    fi
     if [[ ${BUILD_RESULT:-} != success ]]; then
         problems+=("build: ${BUILD_RESULT:-unknown}")
     fi
@@ -208,11 +252,10 @@ aggregate() {
         summary+=("$(jq -c --arg artifact "${dir##*/}" '{platform, manifest_digest, image_id,
             base_image, base_platform_digest, head_commit, artifact: $artifact}' "$dir/image.json")")
     done
-    mkdir -p "$EVIDENCE"
     printf '%s\n' "${summary[@]}" |
         jq -s --arg commit "$GITHUB_SHA" --arg head "${HEAD_SHA:-$GITHUB_SHA}" \
             --arg build "${BUILD_RESULT:-unknown}" --argjson ok "$((${#problems[@]} == 0))" \
-            '{commit: $commit, head_commit: $head, build: $build,
+            '{commit: $commit, head_commit: $head, gateway_changed: true, build: $build,
               passed: ($ok == 1), problems: $ARGS.positional, platforms: .}' \
             --args "${problems[@]}" > "$EVIDENCE/summary.json"
     if ((${#problems[@]})); then
@@ -251,8 +294,15 @@ check_platform() {
         { echo "::error::linux/$arch: invalid SBOM or Trivy result" >&2; return 1; }
     # A base change must carry both inventories and their differences.
     if [[ -d $dir/base-change ]]; then
-        for file in old.json new.json base-commit.txt base-packages.diff.tsv gateway-packages.diff.tsv \
+        # The package differences can be empty. Everything else must have content.
+        for file in old.json old-upstream-index.json new.json new-upstream-index.json base-commit.txt \
             old-base-packages.tsv new-base-packages.tsv old-gateway-packages.tsv new-gateway-packages.tsv; do
+            if [[ ! -s $dir/base-change/$file ]]; then
+                echo "::error::linux/$arch: missing base-change/$file" >&2
+                return 1
+            fi
+        done
+        for file in base-packages.diff.tsv gateway-packages.diff.tsv; do
             if [[ ! -e $dir/base-change/$file ]]; then
                 echo "::error::linux/$arch: missing base-change/$file" >&2
                 return 1
@@ -261,9 +311,10 @@ check_platform() {
     fi
 }
 
-command=${1:?usage: evidence.sh image|base-change|verify|findings|push|index|aggregate ARGS}
+command=${1:?usage: evidence.sh changes|image|base-change|verify|findings|push|index|aggregate ARGS}
 shift
 case $command in
+    changes) changes ;;
     image) image "$@" ;;
     base-change) base_change "$@" ;;
     verify) verify "$@" ;;

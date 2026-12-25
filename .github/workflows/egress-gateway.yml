@@ -1,13 +1,12 @@
 name: Egress gateway
 
+# No path filters: `gateway evidence` and `gateway-gate` must report on every
+# candidate. The changes job decides whether the gateway is built.
 on:
-  # Every pull request runs so that `gateway-gate` always reports. The
-  # `changes` job skips the builds when the gateway is not touched.
   pull_request:
     branches: [main]
   push:
     branches: [main]
-    paths: ['gateway/**', '.github/workflows/egress-gateway*.yml']
   merge_group:
     branches: [main]
     types: [checks_requested]
@@ -21,26 +20,34 @@ permissions:
 jobs:
   changes:
     name: gateway changes
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
-      changed: ${{ steps.diff.outputs.changed }}
+      gateway: ${{ steps.detect.outputs.gateway }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          # The merge base and both ends of the comparison must be available.
           fetch-depth: 0
-      - name: Check for gateway changes
-        id: diff
+      - name: Find gateway changes
+        id: detect
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
-        run: bash gateway/ci/gate.sh changes
+          BEFORE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: bash gateway/ci/evidence.sh changes
+      # The deployment workflows read this step's conclusion from the jobs API:
+      # skipped means this run deliberately builds and publishes nothing.
+      - name: Gateway files changed
+        if: steps.detect.outputs.gateway == 'true'
+        run: echo 'Building and checking the gateway.'
 
   deployment:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: changes
+    if: >-
+      needs.changes.result == 'success' && needs.changes.outputs.gateway == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -65,8 +72,7 @@ jobs:
     needs: [changes, deployment]
     # Only main publications create a deployment.
     if: >-
-      !cancelled() && github.event_name != 'schedule' &&
-      needs.changes.result == 'success' && needs.changes.outputs.changed == 'true' &&
+      !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.gateway == 'true' &&
       (needs.deployment.result == 'success' || needs.deployment.result == 'skipped')
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -190,13 +196,12 @@ jobs:
           retention-days: 90
 
   # One check per candidate commit for approval and branch protection: both
-  # platforms passed and their evidence for this commit is complete.
+  # platforms passed and their evidence for this commit is complete. It passes
+  # at once when the candidate does not change the gateway.
   evidence:
     name: gateway evidence
     needs: [changes, build]
-    if: >-
-      always() && github.event_name != 'schedule' &&
-      needs.changes.result == 'success' && needs.changes.outputs.changed == 'true'
+    if: always() && github.event_name != 'schedule'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -213,6 +218,8 @@ jobs:
           path: collected
       - name: Check both platforms
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          GATEWAY_CHANGED: ${{ needs.changes.outputs.gateway }}
           BUILD_RESULT: ${{ needs.build.result }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash gateway/ci/evidence.sh aggregate collected
@@ -225,12 +232,12 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  # The one required check. It always runs and passes only when the gateway is
-  # unchanged or when both platforms passed with complete evidence.
+  # Always-running gate check. It passes only when the gateway is unchanged and
+  # the builds were skipped, or when both platforms passed with complete evidence.
   gateway-gate:
     name: gateway-gate
     needs: [changes, build, evidence]
-    if: always()
+    if: always() && github.event_name != 'schedule'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -246,7 +253,7 @@ jobs:
       - name: Check the gateway results
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
-          CHANGED: ${{ needs.changes.outputs.changed }}
+          CHANGED: ${{ needs.changes.outputs.gateway }}
           BUILD_RESULT: ${{ needs.build.result }}
           EVIDENCE_RESULT: ${{ needs.evidence.result }}
         run: bash gateway/ci/gate.sh gate
@@ -365,9 +372,9 @@ jobs:
           retention-days: 90
 
   deployment-status:
-    needs: [deployment, build, evidence, publish]
+    needs: [changes, deployment, build, evidence, publish]
     if: >-
-      always() && github.ref == 'refs/heads/main' &&
+      always() && needs.changes.outputs.gateway == 'true' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
