@@ -27,5 +27,6 @@ categories:
       - label: 'dependencies'
   # No `when`: everything the sections above did not take.
   - title: '🛸 Other Changes'
-change-template: '- $TITLE @$AUTHOR (#$NUMBER)'
+# v8 namespaces per-change variables; the old $TITLE/$AUTHOR/$NUMBER are rejected here.
+change-template: '- $CHANGE_TITLE @$CHANGE_AUTHOR ($CHANGE_REFERENCE)'
 no-changes-template: '- No changes'
