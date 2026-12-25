@@ -1,7 +1,7 @@
 name: Egress gateway
 
-# No path filters: `gateway evidence` is a required check, so it must report on
-# every candidate. The changes job decides whether the gateway is built.
+# No path filters: `gateway evidence` and `gateway-gate` must report on every
+# candidate. The changes job decides whether the gateway is built.
 on:
   pull_request:
     branches: [main]
@@ -45,7 +45,8 @@ jobs:
   deployment:
     needs: changes
     if: >-
-      needs.changes.outputs.gateway == 'true' && github.ref == 'refs/heads/main' &&
+      needs.changes.result == 'success' && needs.changes.outputs.gateway == 'true' &&
+      github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
@@ -71,7 +72,7 @@ jobs:
     needs: [changes, deployment]
     # Only main publications create a deployment.
     if: >-
-      !cancelled() && needs.changes.outputs.gateway == 'true' &&
+      !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.gateway == 'true' &&
       (needs.deployment.result == 'success' || needs.deployment.result == 'skipped')
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -230,6 +231,32 @@ jobs:
           path: evidence/
           if-no-files-found: error
           retention-days: 90
+
+  # Always-running gate check. It passes only when the gateway is unchanged and
+  # the builds were skipped, or when both platforms passed with complete evidence.
+  gateway-gate:
+    name: gateway-gate
+    needs: [changes, build, evidence]
+    if: always() && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Fail a cancelled run
+        if: cancelled()
+        run: |
+          echo '::error::The run was cancelled.'
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check the gateway results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHANGED: ${{ needs.changes.outputs.gateway }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          EVIDENCE_RESULT: ${{ needs.evidence.result }}
+        run: bash gateway/ci/gate.sh gate
 
   publish:
     needs: [deployment, build, evidence]

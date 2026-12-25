@@ -352,6 +352,16 @@ PUBLICATION_CONCLUSION=failure bash "$ci/deployment.sh" recover
 grep -Fx 'state=failure' status
 grep -Fx 'log_url=https://github.test/evidence' status
 grep -F 'gateway evidence: Check both platforms' status
+# A failed change check skips the builds and is linked as the cause.
+cat > jobs <<'JSON'
+{"jobs":[{"name":"build (amd64)","conclusion":"skipped","html_url":"https://github.test/skipped"},
+{"name":"gateway changes","conclusion":"failure","html_url":"https://github.test/changes",
+ "steps":[{"name":"Find gateway changes","conclusion":"failure"}]}]}
+JSON
+BUILD_RESULT=skipped EVIDENCE_RESULT=skipped PUBLISH_RESULT=skipped bash "$ci/deployment.sh" finish
+grep -Fx 'state=error' status
+grep -Fx 'log_url=https://github.test/changes' status
+grep -F 'gateway changes: Find gateway changes' status
 echo '{"jobs":[]}' > jobs
 export PUBLICATION_ATTEMPT=2
 bash "$ci/deployment.sh" wait
@@ -436,4 +446,25 @@ jq -e '.payload.attempt == "5"' request
 rm request status
 PUBLICATION_ATTEMPT=1 PUBLICATION_CONCLUSION=cancelled bash "$ci/deployment.sh" recover
 grep -Fx 'state=error' status
+unset PUBLICATION_ATTEMPT DEPLOYMENT_ID BUILD_RESULT PUBLISH_RESULT
+
+# The gate passes only for unchanged gateways or two passing platforms.
+gate() {
+    CHANGES_RESULT=$1 CHANGED=$2 BUILD_RESULT=$3 EVIDENCE_RESULT=$4 bash "$ci/gate.sh" gate
+}
+gate success false skipped success
+gate success true success success
+reject gate success true failure skipped
+grep -F 'build (amd64, arm64): failure' failure.log
+reject gate success true success failure
+reject gate success true cancelled skipped
+reject gate success true skipped skipped
+reject gate success false cancelled success
+reject gate success false skipped skipped
+reject gate success false skipped failure
+reject gate success false skipped cancelled
+reject gate failure '' skipped failure
+grep -F 'gateway changes: failure' failure.log
+reject gate cancelled '' skipped cancelled
+reject gate success '' skipped failure
 echo "Gateway CI tests passed."
