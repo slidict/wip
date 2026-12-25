@@ -47,6 +47,20 @@ no_gateway_change() {
         any(.steps[]?; .name == "Gateway files changed" and .conclusion == "skipped"))' > /dev/null
 }
 
+# Prints the attempt's jobs. A partial rerun does not list the jobs it kept, so
+# add the changes job from the latest earlier attempt when this one has none.
+attempt_jobs() {
+    local jobs_json
+    jobs_json=$(gh api --paginate "$jobs") || return 1
+    printf '%s\n' "$jobs_json"
+    if ! jq -se 'any(.[].jobs[]; .name == "gateway changes")' <<< "$jobs_json" > /dev/null; then
+        gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=all&per_page=100" |
+            jq -sc --argjson attempt "$attempt" '
+                {jobs: [[.[].jobs[] | select(.name == "gateway changes" and .run_attempt <= $attempt)]
+                        | max_by(.run_attempt) // empty]}' || return 1
+    fi
+}
+
 # Reads the attempt's jobs on stdin. Succeeds while the changes job has not finished.
 changes_pending() {
     jq -se 'any(.[].jobs[]; .name == "gateway changes" and .status != "completed")' > /dev/null
@@ -54,14 +68,21 @@ changes_pending() {
 
 # Rerunning just the pinned scan or a status job is not a publication.
 retry() {
-    local i id jobs_json
+    local i id jobs_json pending=0
     for ((i=0; i<30; i++)); do
-        jobs_json=$(gh api --paginate "$jobs")
+        # A transient API failure must not drop the deployment for this attempt.
+        if ! jobs_json=$(attempt_jobs); then
+            sleep 5
+            continue
+        fi
         # A candidate without gateway changes has no publication to track.
         if no_gateway_change <<< "$jobs_json"; then
             return
         fi
-        if changes_pending <<< "$jobs_json"; then
+        # A queued changes job does not use up the attempts, but the builds wait
+        # at most ten minutes for the deployment, so stop waiting by then.
+        if changes_pending <<< "$jobs_json" && ((++pending < 120)); then
+            ((i--)) || true
             sleep 5
             continue
         fi
@@ -145,7 +166,7 @@ recover() {
     else
         # A main publication can be cancelled before GitHub lists any jobs.
         # Only retries can be limited to the pinned scan or status job.
-        jobs_json=$(gh api --paginate "$jobs") || jobs_json=
+        jobs_json=$(attempt_jobs) || jobs_json=
         if no_gateway_change <<< "$jobs_json"; then
             return 0
         fi

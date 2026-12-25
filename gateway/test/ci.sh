@@ -9,6 +9,8 @@ trap 'rm -rf "$work"' EXIT
 cd "$work"
 export GITHUB_SHA=abc GITHUB_SERVER_URL=https://github.test GITHUB_REPOSITORY=org/repo
 export GITHUB_RUN_ID=11 GITHUB_RUN_ATTEMPT=1 GITHUB_OUTPUT=$work/output GITHUB_STEP_SUMMARY=$work/summary
+# The runner exports the real event, which changes how `evidence.sh changes` decides.
+unset GITHUB_EVENT_NAME
 
 reject() {
     if "$@" > failure.log 2>&1; then
@@ -258,6 +260,7 @@ gh() {
         *'deployments?sha=abc&environment=gateway'*) cat deployments ;;
         *'/statuses --jq '*) echo "${LAST_STATUS:-in_progress}" ;;
         *'/jobs') cat jobs ;;
+        *'/runs/11/jobs?filter=all&per_page=100') cat all-jobs 2> /dev/null || echo '{"jobs":[]}' ;;
         *) return 1 ;;
     esac
 }
@@ -370,6 +373,49 @@ for attempt in 1 3; do
 done
 PUBLICATION_ATTEMPT=5 bash "$ci/deployment.sh" retry
 [[ ! -e request && ! -e status ]]
+# A partial rerun does not list the kept changes job, so use the latest earlier one.
+cp jobs saved-jobs
+jq -c '{jobs: [.jobs[0] | .run_attempt = 1, (.steps[1].conclusion = "success" | .run_attempt = 4)]}' jobs > all-jobs
+echo '{"jobs":[{"name":"gateway evidence","status":"in_progress","conclusion":null}]}' > jobs
+PUBLICATION_ATTEMPT=3 bash "$ci/deployment.sh" retry
+PUBLICATION_ATTEMPT=3 PUBLICATION_CONCLUSION=cancelled bash "$ci/deployment.sh" recover
+[[ ! -e request && ! -e status ]]
+PUBLICATION_ATTEMPT=5 bash "$ci/deployment.sh" retry
+jq -e '.payload.attempt == "5"' request
+rm -f request status all-jobs
+# A transient API failure or a long queued changes job still ends with a deployment.
+(
+    sleep() { :; }
+    calls=$work/calls
+    : > "$calls"
+    gh() {
+        if [[ $* == *'/attempts/6/jobs' ]]; then
+            echo >> "$calls"
+            local n
+            n=$(wc -l < "$calls")
+            if ((n == 1)); then return 1; fi
+            if ((n < 60)); then
+                echo '{"jobs":[{"name":"gateway changes","status":"queued"},{"name":"deployment","status":"queued"}]}'
+            else
+                echo '{"jobs":[{"name":"gateway changes","status":"completed","conclusion":"success"},{"name":"deployment","status":"queued"}]}'
+            fi
+            return
+        fi
+        case "$*" in
+            *'POST repos/org/repo/deployments --input -'*) cat > request; echo 23 ;;
+            *'POST repos/org/repo/deployments/'*) printf '%s\n' "$@" > status ;;
+            *'deployments?sha=abc&environment=gateway'*) cat deployments ;;
+            *) return 1 ;;
+        esac
+    }
+    export -f sleep gh
+    export calls
+    PUBLICATION_ATTEMPT=6 bash "$ci/deployment.sh" retry
+)
+jq -e '.payload.attempt == "6"' request
+grep -Fx 'state=in_progress' status
+rm request status
+mv saved-jobs jobs
 # A gateway change still gets its deployment.
 jq '.jobs[0].steps[1].conclusion = "success"' jobs > changed-jobs
 mv changed-jobs jobs
