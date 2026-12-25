@@ -177,11 +177,43 @@ publish_index() {
         > "$EVIDENCE/published.json"
 }
 
+# Whether the candidate changes the gateway or its workflows, compared with the
+# PR or merge queue base or the previous branch tip. Dispatches always build.
+# When the base is unknown or not fetched, build rather than skip.
+changes() {
+    local base=${BEFORE_SHA:-} changed=true files
+    if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]; then
+        echo 'A manual dispatch always builds the gateway.'
+    elif [[ -z $base || $base =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}" 2> /dev/null; then
+        echo "::warning::The base ${base:-(none)} is not available. Building the gateway."
+    else
+        files=$(git diff --name-only "$base" HEAD)
+        if grep -E '^(gateway/|\.github/workflows/egress-gateway[^/]*\.yml$)' <<< "$files"; then
+            echo "Gateway files changed since $base."
+        else
+            changed=false
+            echo "No gateway files changed since $base."
+        fi
+    fi
+    printf 'gateway=%s\n' "$changed" >> "$GITHUB_OUTPUT"
+}
+
 # One check for the candidate: both platforms passed and left complete evidence
 # for this commit. Partial reruns keep the evidence of jobs that were not rerun,
 # so use the latest attempt of each platform.
 aggregate() {
     local collected=$1 arch candidate dir attempt latest base= problems=() summary=()
+    mkdir -p "$EVIDENCE"
+    if [[ ${CHANGES_RESULT:-} == success && ${GATEWAY_CHANGED:-} == false ]]; then
+        jq -n --arg commit "$GITHUB_SHA" --arg head "${HEAD_SHA:-$GITHUB_SHA}" \
+            '{commit: $commit, head_commit: $head, gateway_changed: false, build: "skipped",
+              passed: true, problems: [], platforms: []}' > "$EVIDENCE/summary.json"
+        echo "No gateway changes in $GITHUB_SHA. Nothing to check." | tee -a "$GITHUB_STEP_SUMMARY"
+        return
+    fi
+    if [[ ${CHANGES_RESULT:-} != success || ${GATEWAY_CHANGED:-} != true ]]; then
+        problems+=("gateway changes: ${CHANGES_RESULT:-unknown}")
+    fi
     if [[ ${BUILD_RESULT:-} != success ]]; then
         problems+=("build: ${BUILD_RESULT:-unknown}")
     fi
@@ -208,11 +240,10 @@ aggregate() {
         summary+=("$(jq -c --arg artifact "${dir##*/}" '{platform, manifest_digest, image_id,
             base_image, base_platform_digest, head_commit, artifact: $artifact}' "$dir/image.json")")
     done
-    mkdir -p "$EVIDENCE"
     printf '%s\n' "${summary[@]}" |
         jq -s --arg commit "$GITHUB_SHA" --arg head "${HEAD_SHA:-$GITHUB_SHA}" \
             --arg build "${BUILD_RESULT:-unknown}" --argjson ok "$((${#problems[@]} == 0))" \
-            '{commit: $commit, head_commit: $head, build: $build,
+            '{commit: $commit, head_commit: $head, gateway_changed: true, build: $build,
               passed: ($ok == 1), problems: $ARGS.positional, platforms: .}' \
             --args "${problems[@]}" > "$EVIDENCE/summary.json"
     if ((${#problems[@]})); then
@@ -268,9 +299,10 @@ check_platform() {
     fi
 }
 
-command=${1:?usage: evidence.sh image|base-change|verify|findings|push|index|aggregate ARGS}
+command=${1:?usage: evidence.sh changes|image|base-change|verify|findings|push|index|aggregate ARGS}
 shift
 case $command in
+    changes) changes ;;
     image) image "$@" ;;
     base-change) base_change "$@" ;;
     verify) verify "$@" ;;
