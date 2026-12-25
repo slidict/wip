@@ -28,7 +28,7 @@ Only a matching push to `main` or a dispatch on `main` publishes, and only after
 
 The index tag is `sha-<full commit SHA>`. The platform tags add `-amd64` or `-arm64`. Pin the digest reference printed in the workflow summary. The scheduled scan checks the image pinned in wip's source.
 
-Each publication attempt that changes the gateway has a GitHub Deployment for its commit in the `gateway` environment. It succeeds only after both platforms pass and the index is published. A failure, cancellation or skipped publish results in `failure` or `error`. Failures link to the failing job when its details are available. The companion deployment recovery workflow handles retries and closes unfinished deployments after the run ends, including cancellations that interrupt the status job.
+Each publication attempt that changes the gateway has a GitHub Deployment for its commit in the `gateway` environment. An attempt that ends before the change detection finishes is treated as changing the gateway, so it also gets a deployment, which ends in `error`. It succeeds only after both platforms pass and the index is published. A failure, cancellation or skipped publish results in `failure` or `error`. Failures link to the failing job when its details are available. The companion deployment recovery workflow handles retries and closes unfinished deployments after the run ends, including cancellations that interrupt the status job.
 
 ### Evidence
 
