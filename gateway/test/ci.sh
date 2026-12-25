@@ -273,6 +273,16 @@ PUBLICATION_CONCLUSION=failure bash "$ci/deployment.sh" recover
 grep -Fx 'state=failure' status
 grep -Fx 'log_url=https://github.test/evidence' status
 grep -F 'gateway evidence: Check both platforms' status
+# A failed change check skips the builds and is linked as the cause.
+cat > jobs <<'JSON'
+{"jobs":[{"name":"build (amd64)","conclusion":"skipped","html_url":"https://github.test/skipped"},
+{"name":"gateway changes","conclusion":"failure","html_url":"https://github.test/changes",
+ "steps":[{"name":"Check for gateway changes","conclusion":"failure"}]}]}
+JSON
+BUILD_RESULT=skipped EVIDENCE_RESULT=skipped PUBLISH_RESULT=skipped bash "$ci/deployment.sh" finish
+grep -Fx 'state=error' status
+grep -Fx 'log_url=https://github.test/changes' status
+grep -F 'gateway changes: Check for gateway changes' status
 echo '{"jobs":[]}' > jobs
 export PUBLICATION_ATTEMPT=2
 bash "$ci/deployment.sh" wait
@@ -290,4 +300,72 @@ grep -Fx 'state=success' status
 echo '{"jobs":[{"name":"publish","status":"queued"}]}' > jobs
 PUBLICATION_ATTEMPT=4 bash "$ci/deployment.sh" retry
 jq -e '.payload.attempt == "4"' request
+unset PUBLICATION_ATTEMPT DEPLOYMENT_ID BUILD_RESULT PUBLISH_RESULT
+
+# Change detection: every pull request runs, and only gateway changes build.
+mkdir changes
+(
+    cd changes
+    git init -q
+    commit() { git add -A && git -c user.name=test -c user.email=test@example.test commit -qm "$1" && git rev-parse HEAD; }
+    detect() {
+        rm -f out
+        GITHUB_OUTPUT=out bash "$ci/gate.sh" changes > /dev/null
+        cat out
+    }
+    echo docs > README.md
+    base=$(commit base)
+    git checkout -qb feature
+    echo more >> README.md
+    docs=$(commit docs)
+    # The base branch moving on does not count against the pull request.
+    git checkout -q -
+    mkdir gateway
+    echo base-only > gateway/Dockerfile
+    moved=$(commit moved)
+    [[ $(GITHUB_EVENT_NAME=pull_request BASE_SHA=$moved HEAD_SHA=$docs detect) == changed=false ]]
+    git checkout -q feature
+    mkdir -p gateway/ci
+    echo x > gateway/ci/new.sh
+    gw=$(commit gateway)
+    [[ $(GITHUB_EVENT_NAME=pull_request BASE_SHA=$moved HEAD_SHA=$gw detect) == changed=true ]]
+    mkdir -p .github/workflows
+    echo x > .github/workflows/egress-gateway-deployment.yml
+    wf=$(commit workflow)
+    [[ $(GITHUB_EVENT_NAME=merge_group BASE_SHA=$gw HEAD_SHA=$wf detect) == changed=true ]]
+    echo x > .github/workflows/test.yml
+    other=$(commit other)
+    [[ $(GITHUB_EVENT_NAME=merge_group BASE_SHA=$wf HEAD_SHA=$other detect) == changed=false ]]
+    # Moving a file out of gateway/ changes the gateway.
+    git mv gateway/ci/new.sh new.sh
+    out=$(commit out)
+    [[ $(GITHUB_EVENT_NAME=pull_request BASE_SHA=$other HEAD_SHA=$out detect) == changed=true ]]
+    [[ $(GITHUB_EVENT_NAME=push detect) == changed=true ]]
+    [[ $(GITHUB_EVENT_NAME=workflow_dispatch detect) == changed=true ]]
+    [[ $(GITHUB_EVENT_NAME=schedule detect) == changed=false ]]
+    # An unknown commit or event fails instead of skipping the builds.
+    GITHUB_EVENT_NAME=pull_request BASE_SHA=$base HEAD_SHA=$(printf '1%.0s' {1..40}) reject detect
+    [[ ! -e out ]]
+    GITHUB_EVENT_NAME=pull_request_target reject detect
+    GITHUB_EVENT_NAME=pull_request reject detect
+)
+
+# The gate passes only for unchanged gateways or two passing platforms.
+gate() {
+    CHANGES_RESULT=$1 CHANGED=$2 BUILD_RESULT=$3 EVIDENCE_RESULT=$4 bash "$ci/gate.sh" gate
+}
+gate success false skipped skipped
+gate success true success success
+reject gate success true failure skipped
+grep -F 'build (amd64, arm64): failure' failure.log
+reject gate success true success failure
+reject gate success true cancelled skipped
+reject gate success true skipped skipped
+reject gate success false cancelled skipped
+reject gate success false skipped cancelled
+reject gate failure '' skipped skipped
+grep -F 'gateway changes: failure' failure.log
+reject gate cancelled '' skipped skipped
+reject gate success '' skipped skipped
+
 echo "Gateway CI tests passed."

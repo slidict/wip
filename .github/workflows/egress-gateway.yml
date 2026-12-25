@@ -1,9 +1,10 @@
 name: Egress gateway
 
 on:
+  # Every pull request runs so that `gateway-gate` always reports. The
+  # `changes` job skips the builds when the gateway is not touched.
   pull_request:
     branches: [main]
-    paths: ['gateway/**', '.github/workflows/egress-gateway*.yml']
   push:
     branches: [main]
     paths: ['gateway/**', '.github/workflows/egress-gateway*.yml']
@@ -18,6 +19,26 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: gateway changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          # The merge base and both ends of the comparison must be available.
+          fetch-depth: 0
+      - name: Check for gateway changes
+        id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: bash gateway/ci/gate.sh changes
+
   deployment:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -41,10 +62,11 @@ jobs:
 
   build:
     name: build (${{ matrix.arch }})
-    needs: deployment
+    needs: [changes, deployment]
     # Only main publications create a deployment.
     if: >-
       !cancelled() && github.event_name != 'schedule' &&
+      needs.changes.result == 'success' && needs.changes.outputs.changed == 'true' &&
       (needs.deployment.result == 'success' || needs.deployment.result == 'skipped')
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -171,8 +193,10 @@ jobs:
   # platforms passed and their evidence for this commit is complete.
   evidence:
     name: gateway evidence
-    needs: build
-    if: always() && github.event_name != 'schedule'
+    needs: [changes, build]
+    if: >-
+      always() && github.event_name != 'schedule' &&
+      needs.changes.result == 'success' && needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -200,6 +224,32 @@ jobs:
           path: evidence/
           if-no-files-found: error
           retention-days: 90
+
+  # The one required check. It always runs and passes only when the gateway is
+  # unchanged or when both platforms passed with complete evidence.
+  gateway-gate:
+    name: gateway-gate
+    needs: [changes, build, evidence]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Fail a cancelled run
+        if: cancelled()
+        run: |
+          echo '::error::The run was cancelled.'
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check the gateway results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHANGED: ${{ needs.changes.outputs.changed }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          EVIDENCE_RESULT: ${{ needs.evidence.result }}
+        run: bash gateway/ci/gate.sh gate
 
   publish:
     needs: [deployment, build, evidence]

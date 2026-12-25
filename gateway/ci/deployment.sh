@@ -91,7 +91,8 @@ finish() {
         # Prefer the failing job over its skipped dependants. Failure to read
         # the diagnostics must not prevent posting the terminal state.
         details=$(gh api --paginate "$jobs" | jq -sc '
-            [.[].jobs[] | select(.name == "deployment" or (.name | startswith("build (")) or .name == "gateway evidence" or .name == "publish")
+            [.[].jobs[] | select(.name == "gateway changes" or .name == "deployment" or (.name | startswith("build ("))
+                or .name == "gateway evidence" or .name == "publish")
              | select(.conclusion != "success" and .conclusion != null)
              | [.steps[]? | select(.conclusion == "failure" or .conclusion == "cancelled") | .name] as $failed
              | {url: .html_url, skipped: (.conclusion == "skipped"),
