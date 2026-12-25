@@ -9,6 +9,8 @@ trap 'rm -rf "$work"' EXIT
 cd "$work"
 export GITHUB_SHA=abc GITHUB_SERVER_URL=https://github.test GITHUB_REPOSITORY=org/repo
 export GITHUB_RUN_ID=11 GITHUB_RUN_ATTEMPT=1 GITHUB_OUTPUT=$work/output GITHUB_STEP_SUMMARY=$work/summary
+# The runner exports the real event, which changes how `evidence.sh changes` decides.
+unset GITHUB_EVENT_NAME
 
 reject() {
     if "$@" > failure.log 2>&1; then
@@ -131,6 +133,138 @@ reject bash "$ci/evidence.sh" verify images/arm64 arm64 "$arm64"
 echo changed >> remote-arm64
 reject bash "$ci/evidence.sh" push registry.test/gateway arm64 "$arm64"
 
+# The aggregate check accepts complete passing evidence for both platforms only.
+platform_evidence() {
+    local dir=collected/gateway-evidence-$1-$2 manifest
+    mkdir -p "$dir"
+    echo "{\"arch\":\"$1\"}" > "$dir/manifest-$1.json"
+    manifest=$(digest "$dir/manifest-$1.json")
+    jq -n --arg platform "linux/$1" --arg digest "$manifest" '{commit: "abc", head_commit: "head",
+        platform: $platform, image_id: "local-id", manifest_digest: $digest,
+        base_image: "alpine@sha256:base", base_platform_digest: "sha256:platform"}' > "$dir/image.json"
+    jq -n --arg platform "linux/$1" '{commit: "abc", platform: $platform,
+        build: "success", smoke_test: "success", trivy: "success", job: "success"}' > "$dir/result.json"
+    for file in image-id.txt packages.tsv apk-repositories.txt base.json base-upstream-index.json smoke.log; do
+        echo x > "$dir/$file"
+    done
+    echo '{"bomFormat":"CycloneDX","components":[{}]}' > "$dir/sbom.cdx.json"
+    echo '{"Metadata":{"OS":{"Family":"alpine"}}}' > "$dir/trivy.json"
+}
+rm -rf evidence
+# A candidate without gateway changes passes without platform evidence.
+CHANGES_RESULT=success GATEWAY_CHANGED=false HEAD_SHA=head BUILD_RESULT=skipped \
+    bash "$ci/evidence.sh" aggregate collected
+jq -e '.passed and .gateway_changed == false and .commit == "abc" and .platforms == []' evidence/summary.json
+grep -F 'No gateway changes in abc' "$GITHUB_STEP_SUMMARY"
+# An unknown change result must not skip the checks.
+CHANGES_RESULT=failure BUILD_RESULT=skipped reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'gateway changes: failure' failure.log
+CHANGES_RESULT=success GATEWAY_CHANGED= BUILD_RESULT=skipped reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'gateway changes: success' failure.log
+rm -rf evidence
+export CHANGES_RESULT=success GATEWAY_CHANGED=true BUILD_RESULT=success HEAD_SHA=head
+platform_evidence amd64 1
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'linux/arm64: no evidence' failure.log
+jq -e '.passed == false and .problems == ["linux/arm64: no evidence"]' evidence/summary.json
+# A rerun of one platform leaves the other platform's evidence from an earlier attempt.
+platform_evidence arm64 1
+jq '.smoke_test = "failure"' collected/gateway-evidence-arm64-1/result.json > result
+mv result collected/gateway-evidence-arm64-1/result.json
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'result.json does not record a pass' failure.log
+platform_evidence arm64 2
+mkdir -p collected/gateway-evidence-publish-1 collected/gateway-evidence-summary-1
+bash "$ci/evidence.sh" aggregate collected
+jq -e '.passed and .commit == "abc" and .head_commit == "head" and
+    ([.platforms[].artifact] == ["gateway-evidence-amd64-1", "gateway-evidence-arm64-2"])' evidence/summary.json
+grep -F 'amd64 and arm64 passed' "$GITHUB_STEP_SUMMARY"
+BUILD_RESULT=failure reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'build: failure' failure.log
+HEAD_SHA=other reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'image.json does not match this candidate' failure.log
+GITHUB_SHA=other reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'result.json does not record a pass for other' failure.log
+rm collected/gateway-evidence-arm64-2/smoke.log
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'missing smoke.log' failure.log
+platform_evidence arm64 2
+echo '{"arch":"changed"}' > collected/gateway-evidence-arm64-2/manifest-arm64.json
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'linux/arm64: manifest does not match' failure.log
+platform_evidence arm64 2
+mkdir collected/gateway-evidence-arm64-2/base-change
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'missing base-change/old.json' failure.log
+# A complete base change passes, and each raw upstream index is required.
+for file in old.json old-upstream-index.json new.json new-upstream-index.json base-commit.txt \
+    old-base-packages.tsv new-base-packages.tsv old-gateway-packages.tsv new-gateway-packages.tsv; do
+    echo x > "collected/gateway-evidence-arm64-2/base-change/$file"
+done
+touch collected/gateway-evidence-arm64-2/base-change/{base,gateway}-packages.diff.tsv
+bash "$ci/evidence.sh" aggregate collected
+rm collected/gateway-evidence-arm64-2/base-change/old-upstream-index.json
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'missing base-change/old-upstream-index.json' failure.log
+: > collected/gateway-evidence-arm64-2/base-change/old-upstream-index.json
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'missing base-change/old-upstream-index.json' failure.log
+rm -r collected/gateway-evidence-arm64-2/base-change
+jq '.base_image = "alpine@sha256:other"' collected/gateway-evidence-arm64-2/image.json > image.json
+mv image.json collected/gateway-evidence-arm64-2/image.json
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'linux/arm64: different base image' failure.log
+unset CHANGES_RESULT GATEWAY_CHANGED BUILD_RESULT HEAD_SHA
+
+# Only gateway files and the gateway workflows build the gateway.
+changes() {
+    : > "$GITHUB_OUTPUT"
+    (cd repo && bash "$ci/evidence.sh" changes)
+    grep -Fx "gateway=$1" "$GITHUB_OUTPUT"
+}
+commit() {
+    mkdir -p "repo/$(dirname "$1")"
+    echo "$RANDOM" >> "repo/$1"
+    git -C repo add -A
+    git -C repo -c user.name=test -c user.email=test@example.test commit -qm "$1"
+}
+git init -q repo
+commit README.md
+BEFORE_SHA=$(git -C repo rev-parse HEAD)
+commit docs/guide.md
+commit .github/workflows/test.yml
+BEFORE_SHA=$BEFORE_SHA changes false
+BEFORE_SHA=$BEFORE_SHA GITHUB_EVENT_NAME=workflow_dispatch changes true
+for file in gateway/Dockerfile gateway/ci/evidence.sh .github/workflows/egress-gateway-deployment.yml; do
+    base=$(git -C repo rev-parse HEAD)
+    commit "$file"
+    commit docs/after.md
+    BEFORE_SHA=$base changes true
+done
+# Moving a gateway file elsewhere changes the gateway.
+base=$(git -C repo rev-parse HEAD)
+mkdir -p repo/docs/moved
+git -C repo mv gateway/ci/evidence.sh docs/moved/evidence.sh
+git -C repo -c user.name=test -c user.email=test@example.test commit -qm 'move a gateway file'
+BEFORE_SHA=$base changes true
+# Names that git quotes in its output still change the gateway.
+for file in $'gateway/caf\u00e9.txt' 'gateway/a"b.txt' $'gateway/tab\tname.txt'; do
+    base=$(git -C repo rev-parse HEAD)
+    commit "$file"
+    BEFORE_SHA=$base changes true
+done
+# Similar names outside the gateway do not.
+for file in gateway.md docs/gateway/x.md .github/workflows/egress-gateway.yml.bak .github/workflows/sub/egress-gateway.yml; do
+    base=$(git -C repo rev-parse HEAD)
+    commit "$file"
+    BEFORE_SHA=$base changes false
+done
+# Unknown or unavailable bases build.
+BEFORE_SHA= changes true
+BEFORE_SHA=0000000000000000000000000000000000000000 changes true
+BEFORE_SHA=1234567890123456789012345678901234567890 changes true
+: > "$GITHUB_OUTPUT"
+
 gh() {
     case "$*" in
         *'POST repos/org/repo/deployments --input -'*) cat > request; echo 23 ;;
@@ -138,6 +272,7 @@ gh() {
         *'deployments?sha=abc&environment=gateway'*) cat deployments ;;
         *'/statuses --jq '*) echo "${LAST_STATUS:-in_progress}" ;;
         *'/jobs') cat jobs ;;
+        *'/runs/11/jobs?filter=all&per_page=100') cat all-jobs 2> /dev/null || echo '{"jobs":[]}' ;;
         *) return 1 ;;
     esac
 }
@@ -201,6 +336,23 @@ jq -e '.payload.attempt == "3"' request
 echo '{"jobs":[]}' > jobs
 PUBLISH_RESULT=skipped bash "$ci/deployment.sh" finish
 grep -Fx 'state=error' status
+# Incomplete evidence stops the publication and fails the deployment.
+EVIDENCE_RESULT=failure PUBLISH_RESULT=skipped bash "$ci/deployment.sh" finish
+grep -Fx 'state=failure' status
+grep -Fx 'description=build: success; evidence: failure; publish: skipped' status
+EVIDENCE_RESULT=cancelled PUBLISH_RESULT=skipped bash "$ci/deployment.sh" finish
+grep -Fx 'state=error' status
+grep -Fx 'description=build: success; evidence: cancelled; publish: skipped' status
+cat > jobs <<'JSON'
+{"jobs":[{"name":"publish","conclusion":"skipped","html_url":"https://github.test/skipped"},
+{"name":"gateway evidence","conclusion":"failure","html_url":"https://github.test/evidence",
+ "steps":[{"name":"Check both platforms","conclusion":"failure"}]}]}
+JSON
+PUBLICATION_CONCLUSION=failure bash "$ci/deployment.sh" recover
+grep -Fx 'state=failure' status
+grep -Fx 'log_url=https://github.test/evidence' status
+grep -F 'gateway evidence: Check both platforms' status
+echo '{"jobs":[]}' > jobs
 export PUBLICATION_ATTEMPT=2
 bash "$ci/deployment.sh" wait
 bash "$ci/deployment.sh" finish
@@ -217,4 +369,71 @@ grep -Fx 'state=success' status
 echo '{"jobs":[{"name":"publish","status":"queued"}]}' > jobs
 PUBLICATION_ATTEMPT=4 bash "$ci/deployment.sh" retry
 jq -e '.payload.attempt == "4"' request
+
+# A candidate without gateway changes has no deployment, even when cancelled or rerun.
+rm -f request status
+echo '[]' > deployments
+cat > jobs <<'JSON'
+{"jobs":[{"name":"gateway changes","status":"completed","conclusion":"success",
+  "steps":[{"name":"Find gateway changes","conclusion":"success"},{"name":"Gateway files changed","conclusion":"skipped"}]},
+ {"name":"deployment","status":"completed","conclusion":"skipped"},
+ {"name":"gateway evidence","status":"in_progress","conclusion":null}]}
+JSON
+for attempt in 1 3; do
+    PUBLICATION_ATTEMPT=$attempt PUBLICATION_CONCLUSION=success bash "$ci/deployment.sh" recover
+    PUBLICATION_ATTEMPT=$attempt PUBLICATION_CONCLUSION=cancelled bash "$ci/deployment.sh" recover
+done
+PUBLICATION_ATTEMPT=5 bash "$ci/deployment.sh" retry
+[[ ! -e request && ! -e status ]]
+# A partial rerun does not list the kept changes job, so use the latest earlier one.
+cp jobs saved-jobs
+jq -c '{jobs: [.jobs[0] | .run_attempt = 1, (.steps[1].conclusion = "success" | .run_attempt = 4)]}' jobs > all-jobs
+echo '{"jobs":[{"name":"gateway evidence","status":"in_progress","conclusion":null}]}' > jobs
+PUBLICATION_ATTEMPT=3 bash "$ci/deployment.sh" retry
+PUBLICATION_ATTEMPT=3 PUBLICATION_CONCLUSION=cancelled bash "$ci/deployment.sh" recover
+[[ ! -e request && ! -e status ]]
+PUBLICATION_ATTEMPT=5 bash "$ci/deployment.sh" retry
+jq -e '.payload.attempt == "5"' request
+rm -f request status all-jobs
+# A transient API failure or a long queued changes job still ends with a deployment.
+(
+    sleep() { :; }
+    calls=$work/calls
+    : > "$calls"
+    gh() {
+        if [[ $* == *'/attempts/6/jobs' ]]; then
+            echo >> "$calls"
+            local n
+            n=$(wc -l < "$calls")
+            if ((n == 1)); then return 1; fi
+            if ((n < 60)); then
+                echo '{"jobs":[{"name":"gateway changes","status":"queued"},{"name":"deployment","status":"queued"}]}'
+            else
+                echo '{"jobs":[{"name":"gateway changes","status":"completed","conclusion":"success"},{"name":"deployment","status":"queued"}]}'
+            fi
+            return
+        fi
+        case "$*" in
+            *'POST repos/org/repo/deployments --input -'*) cat > request; echo 23 ;;
+            *'POST repos/org/repo/deployments/'*) printf '%s\n' "$@" > status ;;
+            *'deployments?sha=abc&environment=gateway'*) cat deployments ;;
+            *) return 1 ;;
+        esac
+    }
+    export -f sleep gh
+    export calls
+    PUBLICATION_ATTEMPT=6 bash "$ci/deployment.sh" retry
+)
+jq -e '.payload.attempt == "6"' request
+grep -Fx 'state=in_progress' status
+rm request status
+mv saved-jobs jobs
+# A gateway change still gets its deployment.
+jq '.jobs[0].steps[1].conclusion = "success"' jobs > changed-jobs
+mv changed-jobs jobs
+PUBLICATION_ATTEMPT=5 bash "$ci/deployment.sh" retry
+jq -e '.payload.attempt == "5"' request
+rm request status
+PUBLICATION_ATTEMPT=1 PUBLICATION_CONCLUSION=cancelled bash "$ci/deployment.sh" recover
+grep -Fx 'state=error' status
 echo "Gateway CI tests passed."
