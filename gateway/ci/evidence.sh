@@ -187,7 +187,8 @@ changes() {
     elif [[ -z $base || $base =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}" 2> /dev/null; then
         echo "::warning::The base ${base:-(none)} is not available. Building the gateway."
     else
-        files=$(git diff --name-only "$base" HEAD)
+        # Without rename detection, a file moved out of the gateway lists its old path too.
+        files=$(git diff --no-renames --name-only "$base" HEAD)
         if grep -E '^(gateway/|\.github/workflows/egress-gateway[^/]*\.yml$)' <<< "$files"; then
             echo "Gateway files changed since $base."
         else

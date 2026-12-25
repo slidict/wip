@@ -239,6 +239,12 @@ for file in gateway/Dockerfile gateway/ci/evidence.sh .github/workflows/egress-g
     commit docs/after.md
     BEFORE_SHA=$base changes true
 done
+# Moving a gateway file elsewhere changes the gateway.
+base=$(git -C repo rev-parse HEAD)
+mkdir -p repo/docs/moved
+git -C repo mv gateway/ci/evidence.sh docs/moved/evidence.sh
+git -C repo -c user.name=test -c user.email=test@example.test commit -qm 'move a gateway file'
+BEFORE_SHA=$base changes true
 # Unknown or unavailable bases build.
 BEFORE_SHA= changes true
 BEFORE_SHA=0000000000000000000000000000000000000000 changes true
