@@ -251,8 +251,15 @@ check_platform() {
         { echo "::error::linux/$arch: invalid SBOM or Trivy result" >&2; return 1; }
     # A base change must carry both inventories and their differences.
     if [[ -d $dir/base-change ]]; then
-        for file in old.json new.json base-commit.txt base-packages.diff.tsv gateway-packages.diff.tsv \
+        # The package differences can be empty. Everything else must have content.
+        for file in old.json old-upstream-index.json new.json new-upstream-index.json base-commit.txt \
             old-base-packages.tsv new-base-packages.tsv old-gateway-packages.tsv new-gateway-packages.tsv; do
+            if [[ ! -s $dir/base-change/$file ]]; then
+                echo "::error::linux/$arch: missing base-change/$file" >&2
+                return 1
+            fi
+        done
+        for file in base-packages.diff.tsv gateway-packages.diff.tsv; do
             if [[ ! -e $dir/base-change/$file ]]; then
                 echo "::error::linux/$arch: missing base-change/$file" >&2
                 return 1

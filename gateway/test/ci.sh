@@ -183,6 +183,19 @@ platform_evidence arm64 2
 mkdir collected/gateway-evidence-arm64-2/base-change
 reject bash "$ci/evidence.sh" aggregate collected
 grep -F 'missing base-change/old.json' failure.log
+# A complete base change passes, and each raw upstream index is required.
+for file in old.json old-upstream-index.json new.json new-upstream-index.json base-commit.txt \
+    old-base-packages.tsv new-base-packages.tsv old-gateway-packages.tsv new-gateway-packages.tsv; do
+    echo x > "collected/gateway-evidence-arm64-2/base-change/$file"
+done
+touch collected/gateway-evidence-arm64-2/base-change/{base,gateway}-packages.diff.tsv
+bash "$ci/evidence.sh" aggregate collected
+rm collected/gateway-evidence-arm64-2/base-change/old-upstream-index.json
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'missing base-change/old-upstream-index.json' failure.log
+: > collected/gateway-evidence-arm64-2/base-change/old-upstream-index.json
+reject bash "$ci/evidence.sh" aggregate collected
+grep -F 'missing base-change/old-upstream-index.json' failure.log
 rm -r collected/gateway-evidence-arm64-2/base-change
 jq '.base_image = "alpine@sha256:other"' collected/gateway-evidence-arm64-2/image.json > image.json
 mv image.json collected/gateway-evidence-arm64-2/image.json
@@ -264,6 +277,9 @@ grep -Fx 'state=error' status
 EVIDENCE_RESULT=failure PUBLISH_RESULT=skipped bash "$ci/deployment.sh" finish
 grep -Fx 'state=failure' status
 grep -Fx 'description=build: success; evidence: failure; publish: skipped' status
+EVIDENCE_RESULT=cancelled PUBLISH_RESULT=skipped bash "$ci/deployment.sh" finish
+grep -Fx 'state=error' status
+grep -Fx 'description=build: success; evidence: cancelled; publish: skipped' status
 cat > jobs <<'JSON'
 {"jobs":[{"name":"publish","conclusion":"skipped","html_url":"https://github.test/skipped"},
 {"name":"gateway evidence","conclusion":"failure","html_url":"https://github.test/evidence",

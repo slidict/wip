@@ -85,7 +85,7 @@ finish() {
         reasons="build: $BUILD_RESULT; evidence: ${EVIDENCE_RESULT:-unknown}; publish: $PUBLISH_RESULT"
     else
         state=error
-        reasons="build: $BUILD_RESULT; publish: $PUBLISH_RESULT"
+        reasons="build: $BUILD_RESULT; evidence: ${EVIDENCE_RESULT:-unknown}; publish: $PUBLISH_RESULT"
     fi
     if [[ $state != success ]]; then
         # Prefer the failing job over its skipped dependants. Failure to read
