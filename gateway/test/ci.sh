@@ -247,6 +247,18 @@ mkdir -p repo/docs/moved
 git -C repo mv gateway/ci/evidence.sh docs/moved/evidence.sh
 git -C repo -c user.name=test -c user.email=test@example.test commit -qm 'move a gateway file'
 BEFORE_SHA=$base changes true
+# Names that git quotes in its output still change the gateway.
+for file in $'gateway/caf\u00e9.txt' 'gateway/a"b.txt' $'gateway/tab\tname.txt'; do
+    base=$(git -C repo rev-parse HEAD)
+    commit "$file"
+    BEFORE_SHA=$base changes true
+done
+# Similar names outside the gateway do not.
+for file in gateway.md docs/gateway/x.md .github/workflows/egress-gateway.yml.bak .github/workflows/sub/egress-gateway.yml; do
+    base=$(git -C repo rev-parse HEAD)
+    commit "$file"
+    BEFORE_SHA=$base changes false
+done
 # Unknown or unavailable bases build.
 BEFORE_SHA= changes true
 BEFORE_SHA=0000000000000000000000000000000000000000 changes true

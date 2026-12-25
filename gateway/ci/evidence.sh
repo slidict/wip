@@ -181,20 +181,31 @@ publish_index() {
 # PR or merge queue base or the previous branch tip. Dispatches always build.
 # When the base is unknown or not fetched, build rather than skip.
 changes() {
-    local base=${BEFORE_SHA:-} changed=true files
+    local base=${BEFORE_SHA:-} changed=true status=0
+    # Pathspecs instead of matching the printed names: git quotes names with
+    # non-ASCII or special characters, and a quoted gateway path would not match.
+    local paths=(gateway/ ':(glob).github/workflows/egress-gateway*.yml')
     if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]; then
         echo 'A manual dispatch always builds the gateway.'
     elif [[ -z $base || $base =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}" 2> /dev/null; then
         echo "::warning::The base ${base:-(none)} is not available. Building the gateway."
     else
         # Without rename detection, a file moved out of the gateway lists its old path too.
-        files=$(git diff --no-renames --name-only "$base" HEAD)
-        if grep -E '^(gateway/|\.github/workflows/egress-gateway[^/]*\.yml$)' <<< "$files"; then
-            echo "Gateway files changed since $base."
-        else
-            changed=false
-            echo "No gateway files changed since $base."
-        fi
+        git diff --quiet --no-renames "$base" HEAD -- "${paths[@]}" || status=$?
+        case $status in
+            0)
+                changed=false
+                echo "No gateway files changed since $base."
+                ;;
+            1)
+                git diff --no-renames --name-only "$base" HEAD -- "${paths[@]}"
+                echo "Gateway files changed since $base."
+                ;;
+            *)
+                echo "::error::Could not compare $base with HEAD."
+                return "$status"
+                ;;
+        esac
     fi
     printf 'gateway=%s\n' "$changed" >> "$GITHUB_OUTPUT"
 }
