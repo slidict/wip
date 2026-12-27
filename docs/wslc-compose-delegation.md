@@ -75,7 +75,7 @@ this file. "Upstream" is the `4039b21e` branch state above, which is in no relea
 | Feature | wip | Upstream | Delegate when |
 |---|---|---|---|
 | `image`, `command`, `environment`, `working_dir`, short-syntax `volumes` / `ports` | `ComposeFile.cs: string[] ServiceKeys =` | on branch | released, and wip's identity scheme is reconciled (see below) |
-| `build` (`context`, `dockerfile`, `args`) and build-context staging | `ComposeFile.cs: BuildKeys =`; `wip build` (`Program.cs: BuildCommand(`) | absent | upstream ships Compose `build:`; staging stays wip's until then |
+| `build` (`context`, `dockerfile`, `args`) and build-context staging | `ComposeFile.cs: BuildKeys =`; built on `wip up` (`CliContext.cs: private void EnsureComposeImages(`), staged by `CliContext.cs: private int StageAndBuild(` | absent | upstream ships Compose `build:`; staging stays wip's until then |
 | `depends_on` (`service_started`, `service_healthy`) and `healthcheck` | `ComposeFile.cs: SupportedConditions =` | absent | each is released; `condition: service_healthy` also needs `healthcheck` |
 | `entrypoint`, `user`, `restart`, `profiles` | `ComposeFile.cs: string[] ServiceKeys =` | absent | each is released |
 | `tty`, `stdin_open`, `networks`, `cap_add`, `dns` — accepted and ignored | `ComposeFile.cs: IgnoredServiceKeys =` | absent; rejected by the parser | upstream accepts each key; until then a file using any of them cannot be handed over |
