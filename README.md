@@ -110,7 +110,8 @@ low-level operations.
 wip complements WSLC rather than replacing it. As official WSLC Compose support matures,
 wip intends to delegate overlapping functionality upstream while keeping its
 higher-level developer workflow. See [Issue #120](https://github.com/slidict/wip/issues/120)
-for the current status.
+for the current status and [docs/wslc-compose-delegation.md](docs/wslc-compose-delegation.md)
+for which features move and when.
 
 ## Highlights
 

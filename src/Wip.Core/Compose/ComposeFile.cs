@@ -9,10 +9,11 @@ namespace Wip.Compose;
 /// directly, in place of an external compose-for-wslc binary.
 /// </summary>
 /// <remarks>
-/// This exists only because wslc has no native Compose support yet (tracked upstream in
-/// microsoft/WSL#40948). Delete this file — and its hooks in Config, the CLI, Doctor, and
-/// Initializer — once wslc ships that support, or a compose-for-wslc tool reliably supports
-/// <c>run</c>.
+/// This exists because wslc has no released native Compose support yet (tracked upstream in
+/// microsoft/WSL#40948). It is not removed wholesale when that support ships: each feature is
+/// delegated to <c>wslc compose</c> once a stable release covers it, and the rest stays here
+/// as the fallback. The feature map and the conditions are in
+/// <c>docs/wslc-compose-delegation.md</c>.
 /// </remarks>
 public sealed class ComposeFile
 {
