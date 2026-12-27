@@ -34,8 +34,9 @@ keeping a fallback implementation in wip wherever upstream support is not yet av
   prefer delegating it, and remove or simplify the wip implementation once the upstream one is
   stable.
 - **Keep wip on the workflow layer.** Developer interactions (for example `wip rails console`),
-  `doctor`, `init`, source synchronization, build-context staging and WSLC-specific workarounds
-  are wip's own responsibility and are not delegation targets.
+  `doctor`, `init`, source synchronization and WSLC-specific workarounds are wip's own
+  responsibility and are not delegation targets. Build-context staging is not on this list: it
+  exists to serve Compose `build:` and moves with it.
 
 ## Upstream state as of this snapshot
 
@@ -73,10 +74,10 @@ this note. "Upstream" is the `4039b21e` branch state above, which is in no relea
 |---|---|---|---|
 | `image`, `command`, `environment`, `working_dir`, short-syntax `volumes` / `ports` | `ComposeFile.cs` `ServiceKeys` (`:20`) | on branch | released, and wip's identity scheme is reconciled (see below) |
 | `build` (`context`, `dockerfile`, `args`) and build-context staging | `ComposeFile.cs` `BuildKeys` (`:37`); `wip build` (`Program.cs:670`) | absent | upstream ships Compose `build:`; staging stays wip's until then |
-| `depends_on` (`service_started`, `service_healthy`) and `healthcheck` | `ComposeFile.cs` `SupportedConditions` (`:38`) | absent | both are released together — one without the other cannot order startup |
+| `depends_on` (`service_started`, `service_healthy`) and `healthcheck` | `ComposeFile.cs` `SupportedConditions` (`:38`) | absent | each is released; `condition: service_healthy` also needs `healthcheck` |
 | `entrypoint`, `user`, `restart`, `profiles` | `ComposeFile.cs` `ServiceKeys` (`:20`) | absent | each is released |
 | `${VAR}` interpolation and `.env` | `ComposeFile.cs` `Interpolate` (`:481`); `Config.cs:269` | absent | upstream interpolates with the same rules |
-| `up` / `down` / `stop` / `restart` | `Program.cs:705`, `:744`, `:524`, `:527` | `up`, `stop`, `start`, `remove` on branch; no `down`, no `restart` | `down` is released; `remove` only prunes stopped containers and is not `down` |
+| `up` / `down` / `stop` / `restart` | `Program.cs:705`, `:744`, `:524`, `:527` | `up`, `stop`, `start`, `remove` on branch; no `down`, no `restart` | the matching upstream command is released, for each command; `remove` only prunes stopped containers and is not `down` |
 | `ps` | `Program.cs:520` | on branch | released |
 | `logs` | `Program.cs:806` | on branch since #42410 (2026-12-11) | released |
 | `run`, `exec` | `Program.cs:780`, `:760` | absent | each is released |
