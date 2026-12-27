@@ -74,18 +74,55 @@ this file. "Upstream" is the `4039b21e` branch state above, which is in no relea
 
 | Feature | wip | Upstream | Delegate when |
 |---|---|---|---|
-| `image`, `command`, `environment`, `working_dir`, short-syntax `volumes` / `ports` | `ComposeFile.cs: string[] ServiceKeys =` | on branch | released, and wip's identity scheme is reconciled (see below) |
+| `image`, `command`, `environment`, `working_dir`, short-syntax `volumes` / `ports` | `ComposeFile.cs: string[] ServiceKeys =` | partly on branch; accepts narrower values (see "Value differences") | released with the value differences closed, and wip's identity scheme is reconciled (see below) |
+| top-level keys other than `services` (`volumes`, `networks`, `x-*`, ...) — accepted and ignored | `ComposeFile.cs: document.GetValueOrDefault("services")` | only `version` and `name`; any other is rejected by the parser | upstream accepts each key; until then a file using any of them cannot be handed over |
 | `build` (`context`, `dockerfile`, `args`) and build-context staging | `ComposeFile.cs: BuildKeys =`; built on `wip up` (`CliContext.cs: private void EnsureComposeImages(`), staged by `CliContext.cs: private int StageAndBuild(` | absent | upstream ships Compose `build:`; staging stays wip's until then |
 | `depends_on` (`service_started`, `service_healthy`) and `healthcheck` | `ComposeFile.cs: SupportedConditions =` | absent | each is released; `condition: service_healthy` also needs `healthcheck` |
 | `entrypoint`, `user`, `restart`, `profiles` | `ComposeFile.cs: string[] ServiceKeys =` | absent | each is released |
 | `tty`, `stdin_open`, `networks`, `cap_add`, `dns` — accepted and ignored | `ComposeFile.cs: IgnoredServiceKeys =` | absent; rejected by the parser | upstream accepts each key; until then a file using any of them cannot be handed over |
 | `${VAR}` interpolation and `.env` | `ComposeFile.cs: object? Interpolate(`; `Config.cs: new DotenvLoader(` | absent | upstream interpolates with the same rules |
-| `up` / `down` / `stop` / `restart` | `Program.cs: UpCommand(`, `Program.cs: DownCommand(`, `Program.cs: Simple("stop"`, `Program.cs: Simple("restart"` | `up`, `stop`, `start`, `remove` on branch; no `down`, no `restart` | the matching upstream command is released, for each command; `remove` only prunes stopped containers and is not `down` |
-| `ps` | `Program.cs: Simple("ps"` | on branch | released |
-| `logs` | `Program.cs: LogsCommand(` | on branch since #42410 (2026-12-11) | released |
+| `up` / `down` / `stop` / `restart` | `Program.cs: UpCommand(`, `Program.cs: DownCommand(`, `Program.cs: Simple("stop"`, `Program.cs: Simple("restart"` | `up`, `stop`, `start`, `remove` on branch; no `down`, no `restart` | the matching upstream command is released, for each command, with the differences in "Command differences" closed; `remove` only prunes stopped containers and is not `down` |
+| `ps` | `Program.cs: Simple("ps"` | on branch | released, and not before container creation moves (see "Command differences") |
+| `logs` | `Program.cs: LogsCommand(` | on branch since #42410 (2026-12-11), but always for every service: it takes no service argument, while `wip logs [SERVICE]` follows one container | released with a way to select one service, and not before container creation moves (see "Command differences") |
+| `sync:` mounts and `.env` values that wip adds to the containers it creates | `CommandBuilder.cs: VolumeSpecs(`, `CommandBuilder.cs: MergedEnvironment(` | absent; upstream creates containers from the compose file alone | not a delegation item, but `up` cannot move for a project that uses either until wip has a way to pass them |
 | `run`, `exec` | `Program.cs: RunCommand(`, `Program.cs: ExecCommand(` | absent | each is released |
 | multiple compose files, top-level `name` | not supported — one file from `ComposeBridge.cs: string FilePath(` | on branch | not a delegation item; see "Gaps in wip" |
 | developer interactions, `doctor`, `init`, `sync` | wip | — | never; workflow layer |
+
+### Value differences
+
+Upstream accepting a key does not mean it accepts every value wip does. At `4039b21e`
+(`ComposeSpec.cpp`):
+
+- **`ports`** (`ParseComposePort`): only `HOST:CONTAINER` with two numeric ports. An address
+  (`127.0.0.1:3306:3306`, as in `examples/node/compose.yml`), a protocol suffix, a range or a
+  bare container port is rejected. wip passes the string to `wslc run -p` unchanged.
+- **`volumes`** (`ParseComposeVolume`): only `SOURCE:/DESTINATION`, optionally ending in `:ro`
+  or `:rw`. An anonymous volume (`/data`) or any other option is rejected.
+- **`command`** (`ApplyComposeService`): the string form is split on spaces with no quote
+  handling, so `sh -c "a && b"` is not rejected but runs with the wrong arguments. wip splits it
+  as shell words. The list form is unaffected.
+- **`working_dir`** (`ApplyComposeService`): only a path starting with `/`. wip passes the string
+  to `wslc run -w` unchanged.
+
+### Command differences
+
+A command with the same name does not behave the same. At `4039b21e`:
+
+- **`up` recreates.** `ComposeReconciler::Up` force-deletes the project's containers and creates
+  new ones every time. `wip up` leaves a running container alone and starts a stopped one, so
+  data in a container's writable layer survives it.
+- **`up` always attaches.** `ComposeUpCommand` has no detach option, and cancelling it stops the
+  project. `wip up -d` and `wip up --watch` need a detached start.
+- **`create` then `start` is closer to `wip up -d`.** Neither attaches; `create` reuses the
+  project's containers and `start` accepts running ones. But `create` reuses any nonempty set as
+  it is, so a service added to `compose.yml` later is not created, while `wip up` creates each
+  missing container. `wip restart` corresponds to `stop` then `start`, with the same gap.
+- **Other commands find containers by label.** `ComposeService::ListContainers` (`ps`, `logs`)
+  and the reconciler (`stop`, `start`, `remove`) see only containers carrying WSLC's project
+  labels. Containers wip creates have none, so these commands cannot move before container
+  creation does. Labelling wip's containers instead is rejected in
+  [compose-native-identity-todo.md](compose-native-identity-todo.md).
 
 ## Why nothing can be delegated yet
 
@@ -94,9 +131,10 @@ this file. "Upstream" is the `4039b21e` branch state above, which is in no relea
 2. **The parser fails closed.** Upstream rejects the whole document on the first key it does
    not support. A project using any wip-only key — `build`, `depends_on`, `healthcheck`,
    `entrypoint`, `user`, `restart`, `profiles`, or one that wip accepts and ignores (`tty`,
-   `stdin_open`, `networks`, `cap_add`, `dns`) — cannot hand even its supported subset to
-   `wslc compose`; wip would have to rewrite the file, which hides spec differences instead of
-   removing duplication.
+   `stdin_open`, `networks`, `cap_add`, `dns`, and top-level keys such as `volumes`,
+   `networks` and `x-*`) — cannot hand even its supported subset to `wslc compose`. Nor can one
+   with a `ports`, `volumes` or `working_dir` value outside upstream's syntax. wip would have to
+   rewrite the file, which hides spec differences instead of removing duplication.
 3. **Resource identity differs.** Containers and the network that `compose-native` creates have
    other names and no WSLC labels, so switching a project over strands the old set or collides
    with it. The divergence and its migration hazards are recorded in
