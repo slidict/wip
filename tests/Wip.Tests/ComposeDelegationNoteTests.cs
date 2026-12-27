@@ -1,52 +1,72 @@
+using System.Text.RegularExpressions;
+
 namespace Wip.Tests;
 
 /// <summary>
-/// <c>docs/wslc-compose-delegation.md</c> cites wip's own code by <c>file:line</c>. Those
-/// citations are what a reader follows to decide whether a feature can move to
-/// <c>wslc compose</c>, so a citation that drifts to another line silently points at the wrong
-/// code. Each one is listed here with the text the cited line must hold, and the note must
-/// still contain the citation.
+/// <c>docs/wslc-compose-delegation.md</c> cites wip's own code as <c>`File.cs: code`</c>, where
+/// <c>code</c> is text the file under <c>src/</c> holds. Those citations are what a reader
+/// follows to decide whether a feature can move to <c>wslc compose</c>, so every citation found
+/// in the note is checked: the file must exist exactly once under <c>src/</c> and must still
+/// contain the cited text.
 /// </summary>
 /// <remarks>
+/// <para>
+/// Citations name code, not line numbers, so moving unrelated code does not break this test;
+/// only renaming or removing the cited code does, and then the note is wrong and must change.
+/// </para>
+/// <para>
 /// The upstream claims in the note are not checked here: they describe a branch of another
 /// repository, and are re-read by hand as the note's "How to update" section says.
+/// </para>
 /// </remarks>
 public class ComposeDelegationNoteTests
 {
     private const string Note = "docs/wslc-compose-delegation.md";
 
-    public static TheoryData<string, string, int, string> Citations => new()
-    {
-        { "`ServiceKeys` (`:20`)", "src/Wip.Core/Compose/ComposeFile.cs", 20, "ServiceKeys =" },
-        { "`BuildKeys` (`:37`)", "src/Wip.Core/Compose/ComposeFile.cs", 37, "BuildKeys =" },
-        { "`SupportedConditions` (`:38`)", "src/Wip.Core/Compose/ComposeFile.cs", 38, "SupportedConditions =" },
-        { "`Interpolate` (`:481`)", "src/Wip.Core/Compose/ComposeFile.cs", 481, "object? Interpolate(" },
-        { "`Config.cs:269`", "src/Wip.Core/Configuration/Config.cs", 269, "new DotenvLoader(" },
-        { "`ComposeBridge.cs:39`", "src/Wip.Core/Compose/ComposeBridge.cs", 39, "string FilePath(" },
-        { "`Program.cs:520`", "src/Wip.Cli/Program.cs", 520, "Simple(\"ps\"" },
-        { "`:524`", "src/Wip.Cli/Program.cs", 524, "Simple(\"stop\"" },
-        { "`:527`", "src/Wip.Cli/Program.cs", 527, "Simple(\"restart\"" },
-        { "`Program.cs:670`", "src/Wip.Cli/Program.cs", 670, "new Command(\"build\"" },
-        { "`Program.cs:705`", "src/Wip.Cli/Program.cs", 705, "\"up\"," },
-        { "`:744`", "src/Wip.Cli/Program.cs", 744, "new Command(\"down\"" },
-        { "`:760`", "src/Wip.Cli/Program.cs", 760, "new Command(\"exec\"" },
-        { "`Program.cs:780`", "src/Wip.Cli/Program.cs", 780, "new Command(\"run\"" },
-        { "`Program.cs:806`", "src/Wip.Cli/Program.cs", 806, "new Command(\"logs\"" },
-    };
+    private static readonly Regex Citation = new(@"`(?<file>[A-Za-z]\w*\.cs): (?<code>[^`]+)`");
 
-    [Theory]
-    [MemberData(nameof(Citations))]
-    public void CitedLineHoldsTheCitedCode(string citation, string path, int line, string expected)
+    private static readonly Regex LineCitation = new(@"\.cs:\d+|`:\d+`");
+
+    [Fact]
+    public void EveryCitationPointsAtCodeThatExists()
     {
         var root = RepositoryRoot();
         var note = File.ReadAllText(Path.Combine(root, Note));
-        Assert.Contains(citation, note, StringComparison.Ordinal);
+        var citations = Citation.Matches(note);
 
-        var lines = File.ReadAllLines(Path.Combine(root, path));
-        Assert.True(lines.Length >= line, $"{path} has {lines.Length} lines, but {Note} cites line {line}.");
-        Assert.True(
-            lines[line - 1].Contains(expected, StringComparison.Ordinal),
-            $"{Note} cites {path}:{line} for `{expected}`, but that line is: {lines[line - 1].Trim()}");
+        // The feature map holds well over this many; a regex that matches nothing would
+        // otherwise pass vacuously.
+        Assert.True(citations.Count >= 10, $"Expected the feature map's citations in {Note}, found {citations.Count}.");
+
+        var failures = new List<string>();
+        foreach (Match citation in citations)
+        {
+            var file = citation.Groups["file"].Value;
+            var code = citation.Groups["code"].Value;
+            var candidates = Directory.GetFiles(Path.Combine(root, "src"), file, SearchOption.AllDirectories);
+            if (candidates.Length != 1)
+            {
+                failures.Add($"`{file}: {code}`: expected one {file} under src/, found {candidates.Length}");
+                continue;
+            }
+
+            if (!File.ReadAllText(candidates[0]).Contains(code, StringComparison.Ordinal))
+            {
+                failures.Add($"`{file}: {code}`: {Path.GetRelativePath(root, candidates[0])} no longer contains that text");
+            }
+        }
+
+        Assert.True(failures.Count == 0, $"{Note} has stale citations:\n" + string.Join("\n", failures));
+    }
+
+    [Fact]
+    public void NoteDoesNotCiteLineNumbers()
+    {
+        var note = File.ReadAllText(Path.Combine(RepositoryRoot(), Note));
+        var match = LineCitation.Match(note);
+        Assert.False(
+            match.Success,
+            $"{Note} cites a line number ({match.Value}); cite code as `File.cs: code` so the test can check it.");
     }
 
     /// <summary>

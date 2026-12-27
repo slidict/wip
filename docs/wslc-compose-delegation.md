@@ -67,21 +67,24 @@ What the branch implements at `4039b21e`, read from the code:
 
 ## Feature map
 
-"wip" names where wip implements the feature today, with line numbers as of the commit that adds
-this note. "Upstream" is the `4039b21e` branch state above, which is in no release.
+"wip" names where wip implements the feature today. Each citation is written as
+`<file>.cs: <code>`, where `<code>` is text that file contains, rather than a line number, so it does
+not drift as unrelated code moves; `ComposeDelegationNoteTests` checks every such citation in
+this file. "Upstream" is the `4039b21e` branch state above, which is in no release.
 
 | Feature | wip | Upstream | Delegate when |
 |---|---|---|---|
-| `image`, `command`, `environment`, `working_dir`, short-syntax `volumes` / `ports` | `ComposeFile.cs` `ServiceKeys` (`:20`) | on branch | released, and wip's identity scheme is reconciled (see below) |
-| `build` (`context`, `dockerfile`, `args`) and build-context staging | `ComposeFile.cs` `BuildKeys` (`:37`); `wip build` (`Program.cs:670`) | absent | upstream ships Compose `build:`; staging stays wip's until then |
-| `depends_on` (`service_started`, `service_healthy`) and `healthcheck` | `ComposeFile.cs` `SupportedConditions` (`:38`) | absent | each is released; `condition: service_healthy` also needs `healthcheck` |
-| `entrypoint`, `user`, `restart`, `profiles` | `ComposeFile.cs` `ServiceKeys` (`:20`) | absent | each is released |
-| `${VAR}` interpolation and `.env` | `ComposeFile.cs` `Interpolate` (`:481`); `Config.cs:269` | absent | upstream interpolates with the same rules |
-| `up` / `down` / `stop` / `restart` | `Program.cs:705`, `:744`, `:524`, `:527` | `up`, `stop`, `start`, `remove` on branch; no `down`, no `restart` | the matching upstream command is released, for each command; `remove` only prunes stopped containers and is not `down` |
-| `ps` | `Program.cs:520` | on branch | released |
-| `logs` | `Program.cs:806` | on branch since #42410 (2026-12-11) | released |
-| `run`, `exec` | `Program.cs:780`, `:760` | absent | each is released |
-| multiple compose files, top-level `name` | not supported — one file from `ComposeBridge.FilePath` (`ComposeBridge.cs:39`) | on branch | not a delegation item; see "Gaps in wip" |
+| `image`, `command`, `environment`, `working_dir`, short-syntax `volumes` / `ports` | `ComposeFile.cs: string[] ServiceKeys =` | on branch | released, and wip's identity scheme is reconciled (see below) |
+| `build` (`context`, `dockerfile`, `args`) and build-context staging | `ComposeFile.cs: BuildKeys =`; `wip build` (`Program.cs: BuildCommand(`) | absent | upstream ships Compose `build:`; staging stays wip's until then |
+| `depends_on` (`service_started`, `service_healthy`) and `healthcheck` | `ComposeFile.cs: SupportedConditions =` | absent | each is released; `condition: service_healthy` also needs `healthcheck` |
+| `entrypoint`, `user`, `restart`, `profiles` | `ComposeFile.cs: string[] ServiceKeys =` | absent | each is released |
+| `tty`, `stdin_open`, `networks`, `cap_add`, `dns` — accepted and ignored | `ComposeFile.cs: IgnoredServiceKeys =` | absent; rejected by the parser | upstream accepts each key; until then a file using any of them cannot be handed over |
+| `${VAR}` interpolation and `.env` | `ComposeFile.cs: object? Interpolate(`; `Config.cs: new DotenvLoader(` | absent | upstream interpolates with the same rules |
+| `up` / `down` / `stop` / `restart` | `Program.cs: UpCommand(`, `Program.cs: DownCommand(`, `Program.cs: Simple("stop"`, `Program.cs: Simple("restart"` | `up`, `stop`, `start`, `remove` on branch; no `down`, no `restart` | the matching upstream command is released, for each command; `remove` only prunes stopped containers and is not `down` |
+| `ps` | `Program.cs: Simple("ps"` | on branch | released |
+| `logs` | `Program.cs: LogsCommand(` | on branch since #42410 (2026-12-11) | released |
+| `run`, `exec` | `Program.cs: RunCommand(`, `Program.cs: ExecCommand(` | absent | each is released |
+| multiple compose files, top-level `name` | not supported — one file from `ComposeBridge.cs: string FilePath(` | on branch | not a delegation item; see "Gaps in wip" |
 | developer interactions, `doctor`, `init`, `sync` | wip | — | never; workflow layer |
 
 ## Why nothing can be delegated yet
@@ -90,7 +93,8 @@ this note. "Upstream" is the `4039b21e` branch state above, which is in no relea
    would make wip depend on a branch build no user has.
 2. **The parser fails closed.** Upstream rejects the whole document on the first key it does
    not support. A project using any wip-only key — `build`, `depends_on`, `healthcheck`,
-   `entrypoint`, `user`, `restart`, `profiles` — cannot hand even its supported subset to
+   `entrypoint`, `user`, `restart`, `profiles`, or one that wip accepts and ignores (`tty`,
+   `stdin_open`, `networks`, `cap_add`, `dns`) — cannot hand even its supported subset to
    `wslc compose`; wip would have to rewrite the file, which hides spec differences instead of
    removing duplication.
 3. **Resource identity differs.** Containers and the network that `compose-native` creates have
