@@ -15,6 +15,8 @@ workflow to Microsoft WSLC. It collects a project's container, image, environmen
 commands into a single `wip.yml`, and forwards them to `wslc.exe` / `wslc` as safe argument arrays
 (no shell interpolation).
 
+**Slides:** [Introduction to wip: one CLI for WSLC workflows](https://slidict.io/slides/160)
+
 ![wip demo](https://raw.githubusercontent.com/slidict/wip/main/docs/demo.gif)
 
 > **Status:** early release. Expect to track WSLC's own interface as it evolves.
