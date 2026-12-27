@@ -31,19 +31,20 @@ public class ComposeDelegationNoteTests
     public void EveryCitationPointsAtCodeThatExists()
     {
         var root = RepositoryRoot();
-        var note = File.ReadAllText(Path.Join(root, Note));
+        var note = ReadNote(root);
         var citations = Citation.Matches(note);
 
         // The feature map holds well over this many; a regex that matches nothing would
         // otherwise pass vacuously.
         Assert.True(citations.Count >= 10, $"Expected the feature map's citations in {Note}, found {citations.Count}.");
 
+        var sources = SourceFiles(root).ToLookup(path => Path.GetFileName(path), StringComparer.Ordinal);
         var failures = new List<string>();
         foreach (Match citation in citations)
         {
             var file = citation.Groups["file"].Value;
             var code = citation.Groups["code"].Value;
-            var candidates = Directory.GetFiles(Path.Join(root, "src"), file, SearchOption.AllDirectories);
+            var candidates = sources[file].ToArray();
             if (candidates.Length != 1)
             {
                 failures.Add($"`{file}: {code}`: expected one {file} under src/, found {candidates.Length}");
@@ -62,11 +63,65 @@ public class ComposeDelegationNoteTests
     [Fact]
     public void NoteDoesNotCiteLineNumbers()
     {
-        var note = File.ReadAllText(Path.Join(RepositoryRoot(), Note));
+        var note = ReadNote(RepositoryRoot());
         var match = LineCitation.Match(note);
         Assert.False(
             match.Success,
             $"{Note} cites a line number ({match.Value}); cite code as `File.cs: code` so the test can check it.");
+    }
+
+    private static string ReadNote(string root)
+    {
+        var path = Path.Join(root, Note);
+        RejectLink(Path.GetDirectoryName(path)!);
+        RejectLink(path);
+        return File.ReadAllText(path);
+    }
+
+    private static IEnumerable<string> SourceFiles(string root)
+    {
+        var src = Path.Join(root, "src");
+        // Enumeration options only apply to entries below the starting directory.
+        RejectLink(src);
+        return Directory.EnumerateFiles(src, "*.cs", new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = false,
+        });
+    }
+
+    private static void RejectLink(string path)
+    {
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException($"The delegation check cannot follow a link at {path}.");
+    }
+
+    [Fact]
+    public void LinksCannotSupplyTheNoteOrCitedCode()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Creating symbolic links can require Windows developer privileges.");
+        var temp = Directory.CreateTempSubdirectory("wip-delegation-");
+        try
+        {
+            var root = temp.CreateSubdirectory("repo");
+            var outside = temp.CreateSubdirectory("other");
+            var file = Path.Join(outside.FullName, "Other.cs");
+            File.WriteAllText(file, "class Other {}");
+
+            var src = root.CreateSubdirectory("src");
+            File.CreateSymbolicLink(Path.Join(src.FullName, "Linked.cs"), file);
+            Directory.CreateSymbolicLink(Path.Join(src.FullName, "linked"), outside.FullName);
+            Assert.Empty(SourceFiles(root.FullName));
+
+            root.CreateSubdirectory("docs");
+            File.CreateSymbolicLink(Path.Join(root.FullName, Note), file);
+            Assert.Throws<IOException>(() => ReadNote(root.FullName));
+        }
+        finally
+        {
+            temp.Delete(recursive: true);
+        }
     }
 
     /// <summary>
