@@ -31,7 +31,7 @@ public class ComposeDelegationNoteTests
     public void EveryCitationPointsAtCodeThatExists()
     {
         var root = RepositoryRoot();
-        var note = File.ReadAllText(Path.Combine(root, Note));
+        var note = File.ReadAllText(Path.Join(root, Note));
         var citations = Citation.Matches(note);
 
         // The feature map holds well over this many; a regex that matches nothing would
@@ -43,7 +43,7 @@ public class ComposeDelegationNoteTests
         {
             var file = citation.Groups["file"].Value;
             var code = citation.Groups["code"].Value;
-            var candidates = Directory.GetFiles(Path.Combine(root, "src"), file, SearchOption.AllDirectories);
+            var candidates = Directory.GetFiles(Path.Join(root, "src"), file, SearchOption.AllDirectories);
             if (candidates.Length != 1)
             {
                 failures.Add($"`{file}: {code}`: expected one {file} under src/, found {candidates.Length}");
@@ -62,7 +62,7 @@ public class ComposeDelegationNoteTests
     [Fact]
     public void NoteDoesNotCiteLineNumbers()
     {
-        var note = File.ReadAllText(Path.Combine(RepositoryRoot(), Note));
+        var note = File.ReadAllText(Path.Join(RepositoryRoot(), Note));
         var match = LineCitation.Match(note);
         Assert.False(
             match.Success,
@@ -78,7 +78,7 @@ public class ComposeDelegationNoteTests
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         while (directory is not null)
         {
-            if (File.Exists(Path.Combine(directory.FullName, "wip.slnx"))) return directory.FullName;
+            if (File.Exists(Path.Join(directory.FullName, "wip.slnx"))) return directory.FullName;
             directory = directory.Parent;
         }
 
