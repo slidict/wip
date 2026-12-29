@@ -21,26 +21,38 @@ public sealed class Initializer
     };
 
     /// <summary>
-    /// sync.exclude patterns written for each --template. They mirror that stack's own
-    /// github/gitignore template: directories either regenerated inside the container, or too
-    /// large or irrelevant to mirror over rsync.
+    /// Dotenv patterns excluded from host-directory sync so local secrets are not mirrored into
+    /// containers by default. Shared with <see cref="Ai.WipAiGenerator"/> so both init paths
+    /// use the same list.
+    /// </summary>
+    public static readonly IReadOnlyList<string> DotenvExcludes = Array.AsReadOnly([".env", ".env.*"]);
+
+    /// <summary>
+    /// Excluded regardless of --template: VCS metadata and dotenv files that may carry secrets.
+    /// </summary>
+    private static readonly string[] CommonExcludes = [".git", .. DotenvExcludes];
+
+    /// <summary>
+    /// Additional sync.exclude patterns written for each --template. They mirror that stack's
+    /// own github/gitignore template: directories either regenerated inside the container, or
+    /// too large or irrelevant to mirror over rsync.
     /// </summary>
     private static readonly Dictionary<string, string[]> TemplateExcludes = new(StringComparer.Ordinal)
     {
         ["rails"] =
         [
-            ".git", "log/", "tmp/", "storage/", "public/assets/", "public/packs/", ".bundle/",
+            "log/", "tmp/", "storage/", "public/assets/", "public/packs/", ".bundle/",
             "vendor/bundle/", "coverage/", "node_modules/",
         ],
         // Plain Ruby, for projects that are not Rails: no storage/ or public/ to skip.
-        ["ruby"] = [".git", "log/", "tmp/", ".bundle/", "vendor/bundle/", "coverage/"],
-        ["node"] = [".git", "node_modules/", "dist/", "build/", ".next/", ".cache/", "coverage/"],
-        ["rust"] = [".git", "target/"],
-        ["csharp"] = [".git", "bin/", "obj/", ".vs/", "packages/"],
+        ["ruby"] = ["log/", "tmp/", ".bundle/", "vendor/bundle/", "coverage/"],
+        ["node"] = ["node_modules/", "dist/", "build/", ".next/", ".cache/", "coverage/"],
+        ["rust"] = ["target/"],
+        ["csharp"] = ["bin/", "obj/", ".vs/", "packages/"],
     };
 
-    /// <summary>Used when --template is omitted — the same starting point the README uses.</summary>
-    private static readonly string[] FallbackExcludes = [".git", "tmp/", "node_modules/"];
+    /// <summary>Additional patterns used when --template is omitted — the same starting point the README uses.</summary>
+    private static readonly string[] FallbackExcludes = ["tmp/", "node_modules/"];
 
     /// <summary>
     /// Appended to both templates. <c>interaction:</c> itself stays commented, since an empty
@@ -93,7 +105,9 @@ public sealed class Initializer
 
     private string ExcludeList => string.Join(
         "\n",
-        (template is null ? FallbackExcludes : TemplateExcludes[template]).Select(pattern => $"  - {pattern}"));
+        CommonExcludes
+            .Concat(template is null ? FallbackExcludes : TemplateExcludes[template])
+            .Select(pattern => $"  - {pattern}"));
 
     /// <summary>
     /// Appended to <c>sync:</c> in both templates. Every key here is either a plain constant
@@ -120,6 +134,7 @@ public sealed class Initializer
             delete: true
 
             {ExcludeComment}
+            # .env.* also excludes sample files such as .env.example; adjust if the container needs them
             exclude:
             {ExcludeList}
 

@@ -32,6 +32,12 @@ public sealed class VolumeLifecycle(SandboxSettings settings, SandboxBackend bac
     public const string PolicyLabel = "io.slidict.wip.persistent";
     public const string InstanceLabel = "io.slidict.wip.instance";
     public const string MirrorLabel = "io.slidict.wip.mirror";
+    /// <summary>
+    /// Host-side state directory (<c>.wip/volume-usage/usage.lock</c>, etc.) anchored to the
+    /// sync root so <c>wip volume sync</c> never mirrors its own open lock files while leaving
+    /// any nested <c>.wip</c> deeper in the tree alone.
+    /// </summary>
+    public const string InternalStateExclude = "/.wip";
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan MutationTimeout = TimeSpan.FromMinutes(2);
     /// <summary>
@@ -157,7 +163,12 @@ public sealed class VolumeLifecycle(SandboxSettings settings, SandboxBackend bac
             sync.Image,
         };
         arguments.AddRange(SyncSettings.MirrorCommand(
-            SyncSettings.DefaultBinary, sync.Mount, definition.Mount, sync.Delete, sync.Exclude));
+            SyncSettings.DefaultBinary, sync.Mount, definition.Mount, sync.Delete,
+            // First, because rsync applies the first matching rule: a configured "+ " pattern
+            // must not be able to bring the state directory back. Repeated after every "!",
+            // which rsync reads as "discard all rules so far".
+            [InternalStateExclude, .. sync.Exclude.SelectMany(pattern =>
+                pattern == "!" ? new[] { pattern, InternalStateExclude } : [pattern])]));
         return backend(arguments, MirrorTimeout, SandboxConsoleMode.Stream).Code;
     }
 

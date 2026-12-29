@@ -27,7 +27,8 @@ public class InitializerRoundTripTests
     {
         using var directory = new TemporaryDirectory();
         var path = Path.Combine(directory.Path, "wip.yml");
-        File.WriteAllText(path, new Initializer(directory.Path, template).Call());
+        var text = new Initializer(directory.Path, template).Call();
+        File.WriteAllText(path, text);
 
         var config = new ConfigLoader(path: path).Load();
 
@@ -35,13 +36,17 @@ public class InitializerRoundTripTests
         Assert.Equal("app", config.Container);
         Assert.NotNull(config.Sync);
         Assert.Equal("/host-src", config.Sync!.Mount);
+        Assert.Contains(".env", config.Sync.Exclude);
+        Assert.Contains(".env.*", config.Sync.Exclude);
+        Assert.Contains(text.Split('\n'), line => line.TrimStart().StartsWith("#", StringComparison.Ordinal) && line.Contains(".env.example", StringComparison.Ordinal));
 
         // restart: "no" has to survive as the string, not resolve to boolean false.
         Assert.Equal("no", RubyValue.ToStringValue(config.Dependency("app")!["restart"]));
     }
 
-    [Fact]
-    public void ComposeTemplateIsChosenWhenAComposeFileExists()
+    [Theory]
+    [MemberData(nameof(Templates))]
+    public void ComposeTemplateExcludesDotenvFilesForEveryTemplate(string? template)
     {
         using var directory = new TemporaryDirectory();
         File.WriteAllText(Path.Combine(directory.Path, "compose.yml"), """
@@ -50,15 +55,20 @@ public class InitializerRoundTripTests
                 image: busybox:latest
             """);
 
-        var initializer = new Initializer(directory.Path);
+        var initializer = new Initializer(directory.Path, template);
         Assert.True(initializer.IsCompose);
 
         var path = Path.Combine(directory.Path, "wip.yml");
-        File.WriteAllText(path, initializer.Call());
+        var text = initializer.Call();
+        File.WriteAllText(path, text);
 
         var config = new ConfigLoader(path: path).Load();
         Assert.Equal("compose-native", config.Mode);
         Assert.Equal("app", config.Container);
+        Assert.NotNull(config.Sync);
+        Assert.Contains(".env", config.Sync!.Exclude);
+        Assert.Contains(".env.*", config.Sync.Exclude);
+        Assert.Contains(text.Split('\n'), line => line.TrimStart().StartsWith("#", StringComparison.Ordinal) && line.Contains(".env.example", StringComparison.Ordinal));
     }
 
     /// <summary>
