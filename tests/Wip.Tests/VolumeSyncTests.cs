@@ -164,6 +164,21 @@ public class VolumeSyncTests
     }
 
     [Fact]
+    public void MirrorExcludesRootWipStateAgainAfterAPatternThatClearsTheRules()
+    {
+        // rsync reads a lone "!" as "discard all rules so far", the built-in one included.
+        var yaml = Yaml.Replace("exclude: [.git, node_modules]", "exclude: [.git, '!', '+ */', tmp]");
+        var fake = new Fake();
+        fake.Add("src");
+        new VolumeLifecycle(Settings(yaml), fake.Run, new Usage()).Sync("src", "/host/workspace");
+
+        var mirror = fake.Calls.Single(call => call[0] == "run");
+        Assert.Equal(
+            ["--exclude=/.wip", "--exclude=.git", "--exclude=!", "--exclude=/.wip", "--exclude=+ */", "--exclude=tmp"],
+            mirror.Where(argument => argument.StartsWith("--exclude=", StringComparison.Ordinal)));
+    }
+
+    [Fact]
     public void RunningSandboxesThatReferenceTheVolumeDoNotBlockTheMirror()
     {
         var fake = new Fake { Referencing = ["c0ffee0c0ffee0c0"] };

@@ -165,8 +165,10 @@ public sealed class VolumeLifecycle(SandboxSettings settings, SandboxBackend bac
         arguments.AddRange(SyncSettings.MirrorCommand(
             SyncSettings.DefaultBinary, sync.Mount, definition.Mount, sync.Delete,
             // First, because rsync applies the first matching rule: a configured "+ " pattern
-            // must not be able to bring the state directory back.
-            [InternalStateExclude, .. sync.Exclude]));
+            // must not be able to bring the state directory back. Repeated after every "!",
+            // which rsync reads as "discard all rules so far".
+            [InternalStateExclude, .. sync.Exclude.SelectMany(pattern =>
+                pattern == "!" ? new[] { pattern, InternalStateExclude } : [pattern])]));
         return backend(arguments, MirrorTimeout, SandboxConsoleMode.Stream).Code;
     }
 

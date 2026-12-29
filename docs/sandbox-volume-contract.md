@@ -94,7 +94,8 @@ at load, while allowing them in `source` for the same Windows host path reason.
 The rsync invocation is `SyncSettings.MirrorCommand`, the same option set the legacy `sync:`
 block uses, rather than a second copy of it, with `/.wip` always excluded first so `wip`'s own
 host-side state directory (including open lock files under `.wip/volume-usage/`) is not
-mirrored from the root of `source`, even when omitted from `exclude`. Only that root is covered:
+mirrored from the root of `source`, even when omitted from `exclude`. It is repeated after a `!` entry,
+which rsync reads as "discard all rules so far". Only that root is covered:
 when `source` is a parent of wip.yml's directory, add the nested `.wip` to `exclude`.
 The mirror creates no storage: a volume that does not exist yet is reported, and `volume create` remains the explicit creation step. Sandboxes
 referencing the volume keep running and are neither attached nor detached, and the host side is
