@@ -21,9 +21,16 @@ public sealed class Initializer
     };
 
     /// <summary>
+    /// Dotenv patterns excluded from host-directory sync so local secrets are not mirrored into
+    /// containers by default. Shared with <see cref="Ai.WipAiGenerator"/> so both init paths
+    /// use the same list.
+    /// </summary>
+    public static readonly IReadOnlyList<string> DotenvExcludes = Array.AsReadOnly([".env", ".env.*"]);
+
+    /// <summary>
     /// Excluded regardless of --template: VCS metadata and dotenv files that may carry secrets.
     /// </summary>
-    private static readonly string[] CommonExcludes = [".git", ".env", ".env.*"];
+    private static readonly string[] CommonExcludes = [".git", .. DotenvExcludes];
 
     /// <summary>
     /// Additional sync.exclude patterns written for each --template. They mirror that stack's

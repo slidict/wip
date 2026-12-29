@@ -52,6 +52,7 @@ public sealed class WipAiGenerator
           rspec:
             command: bundle exec rspec
         Source sync belongs under sync and may use source, target, mount, volume, delete, exclude, command, options, interval, mode.
+        When adding a new sync block (top-level sync or under volumes), include {{string.Join(" and ", Initializer.DotenvExcludes)}} in exclude unless the user asks otherwise or you are preserving an existing wip.yml's exclude.
         Prefer facts in the project files. Do not invent credentials. Do not include secrets or host file contents not shown below.
 
         User request:

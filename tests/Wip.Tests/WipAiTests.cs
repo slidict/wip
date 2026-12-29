@@ -723,6 +723,20 @@ public class WipAiTests
             TestContext.Current.CancellationToken));
     }
 
+    [Fact]
+    public void GeneratorPromptInstructsExcludingDotenvFilesInSync()
+    {
+        using var directory = new TemporaryDirectory();
+        var prompt = WipAiGenerator.BuildPrompt(
+            "Add sync", new ProjectSnapshot(directory.Path, []), null);
+
+        Assert.Contains(string.Join(" and ", Initializer.DotenvExcludes), prompt);
+        foreach (var pattern in Initializer.DotenvExcludes)
+        {
+            Assert.Contains(pattern, prompt);
+        }
+    }
+
     private static string Write(string path, string content)
     {
         File.WriteAllText(path, content);
