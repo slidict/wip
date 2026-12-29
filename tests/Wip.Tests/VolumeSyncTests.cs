@@ -151,15 +151,16 @@ public class VolumeSyncTests
     }
 
     [Fact]
-    public void MirrorDoesNotDuplicateRootWipExcludeWhenAlreadyDeclared()
+    public void MirrorExcludesRootWipStateBeforeAnyConfiguredIncludePattern()
     {
-        var yaml = Yaml.Replace("exclude: [.git, node_modules]", "exclude: [/.wip, .git]");
+        // rsync applies the first matching rule, so "+ */" ahead of "/.wip" would copy the directory.
+        var yaml = Yaml.Replace("exclude: [.git, node_modules]", "exclude: ['+ */', /.wip, .git]");
         var fake = new Fake();
         fake.Add("src");
         new VolumeLifecycle(Settings(yaml), fake.Run, new Usage()).Sync("src", "/host/workspace");
 
         var mirror = fake.Calls.Single(call => call[0] == "run");
-        Assert.Single(mirror, argument => argument == "--exclude=/.wip");
+        Assert.Equal("--exclude=/.wip", mirror.First(argument => argument.StartsWith("--exclude=", StringComparison.Ordinal)));
     }
 
     [Fact]

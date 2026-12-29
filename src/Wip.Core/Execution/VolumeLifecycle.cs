@@ -163,14 +163,12 @@ public sealed class VolumeLifecycle(SandboxSettings settings, SandboxBackend bac
             sync.Image,
         };
         arguments.AddRange(SyncSettings.MirrorCommand(
-            SyncSettings.DefaultBinary, sync.Mount, definition.Mount, sync.Delete, EffectiveExcludes(sync.Exclude)));
+            SyncSettings.DefaultBinary, sync.Mount, definition.Mount, sync.Delete,
+            // First, because rsync applies the first matching rule: a configured "+ " pattern
+            // must not be able to bring the state directory back.
+            [InternalStateExclude, .. sync.Exclude]));
         return backend(arguments, MirrorTimeout, SandboxConsoleMode.Stream).Code;
     }
-
-    private static IEnumerable<string> EffectiveExcludes(IReadOnlyList<string> configured) =>
-        configured.Contains(InternalStateExclude, StringComparer.Ordinal)
-            ? configured
-            : [InternalStateExclude, .. configured];
 
     /// <summary>Every reference, and how many of them are this volume's own sync mirror.</summary>
     private (IReadOnlyList<string> All, int OwnMirrors) References(string backendName, string identity)
