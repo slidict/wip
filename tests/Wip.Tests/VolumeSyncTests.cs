@@ -117,7 +117,7 @@ public class VolumeSyncTests
             "--mount", $"type=volume,source={backend},target=/workspace/src",
             "mirror:1",
             "rsync", "-r", "-l", "-t", "--whole-file", "--delete",
-            "--exclude=.git", "--exclude=node_modules",
+            "--exclude=/.wip", "--exclude=.git", "--exclude=node_modules",
             "/host-src/", "/workspace/src/",
         ], mirror);
     }
@@ -132,8 +132,34 @@ public class VolumeSyncTests
 
         var mirror = fake.Calls.Single(call => call[0] == "run");
         var expected = SyncSettings.MirrorCommand(
-            SyncSettings.DefaultBinary, "/host-src", "/workspace/src", delete: true, [".git", "node_modules"]);
+            SyncSettings.DefaultBinary, "/host-src", "/workspace/src", delete: true,
+            [VolumeLifecycle.InternalStateExclude, ".git", "node_modules"]);
         Assert.Equal(expected, mirror[^expected.Count..]);
+    }
+
+    [Fact]
+    public void MirrorAlwaysExcludesRootWipStateEvenWhenExcludeIsOmitted()
+    {
+        var yaml = Yaml.Replace("      exclude: [.git, node_modules]\n", "");
+        var fake = new Fake();
+        fake.Add("src");
+        new VolumeLifecycle(Settings(yaml), fake.Run, new Usage()).Sync("src", "/host/workspace");
+
+        var mirror = fake.Calls.Single(call => call[0] == "run");
+        Assert.Contains("--exclude=/.wip", mirror);
+        Assert.DoesNotContain("--exclude=.wip", mirror);
+    }
+
+    [Fact]
+    public void MirrorDoesNotDuplicateRootWipExcludeWhenAlreadyDeclared()
+    {
+        var yaml = Yaml.Replace("exclude: [.git, node_modules]", "exclude: [/.wip, .git]");
+        var fake = new Fake();
+        fake.Add("src");
+        new VolumeLifecycle(Settings(yaml), fake.Run, new Usage()).Sync("src", "/host/workspace");
+
+        var mirror = fake.Calls.Single(call => call[0] == "run");
+        Assert.Single(mirror, argument => argument == "--exclude=/.wip");
     }
 
     [Fact]

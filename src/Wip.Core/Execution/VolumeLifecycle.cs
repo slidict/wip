@@ -32,6 +32,12 @@ public sealed class VolumeLifecycle(SandboxSettings settings, SandboxBackend bac
     public const string PolicyLabel = "io.slidict.wip.persistent";
     public const string InstanceLabel = "io.slidict.wip.instance";
     public const string MirrorLabel = "io.slidict.wip.mirror";
+    /// <summary>
+    /// Host-side state directory (<c>.wip/volume-usage/usage.lock</c>, etc.) anchored to the
+    /// sync root so <c>wip volume sync</c> never mirrors its own open lock files while leaving
+    /// any nested <c>.wip</c> deeper in the tree alone.
+    /// </summary>
+    public const string InternalStateExclude = "/.wip";
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan MutationTimeout = TimeSpan.FromMinutes(2);
     /// <summary>
@@ -157,9 +163,14 @@ public sealed class VolumeLifecycle(SandboxSettings settings, SandboxBackend bac
             sync.Image,
         };
         arguments.AddRange(SyncSettings.MirrorCommand(
-            SyncSettings.DefaultBinary, sync.Mount, definition.Mount, sync.Delete, sync.Exclude));
+            SyncSettings.DefaultBinary, sync.Mount, definition.Mount, sync.Delete, EffectiveExcludes(sync.Exclude)));
         return backend(arguments, MirrorTimeout, SandboxConsoleMode.Stream).Code;
     }
+
+    private static IEnumerable<string> EffectiveExcludes(IReadOnlyList<string> configured) =>
+        configured.Contains(InternalStateExclude, StringComparer.Ordinal)
+            ? configured
+            : [InternalStateExclude, .. configured];
 
     /// <summary>Every reference, and how many of them are this volume's own sync mirror.</summary>
     private (IReadOnlyList<string> All, int OwnMirrors) References(string backendName, string identity)

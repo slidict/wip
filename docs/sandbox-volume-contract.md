@@ -92,7 +92,9 @@ at load, while allowing them in `source` for the same Windows host path reason.
 `wip volume sync` resolves the volume's current generation, then runs
 `run --rm -v <source>:<sync.mount>:ro --mount type=volume,source=<generation>,target=<mount> <image> rsync …`.
 The rsync invocation is `SyncSettings.MirrorCommand`, the same option set the legacy `sync:`
-block uses, rather than a second copy of it. The mirror creates no storage: a volume that does
+block uses, rather than a second copy of it, with `/.wip` always excluded so `wip`'s own
+host-side state directory (including open lock files under `.wip/volume-usage/`) is never
+mirrored even when omitted from `exclude`. The mirror creates no storage: a volume that does
 not exist yet is reported, and `volume create` remains the explicit creation step. Sandboxes
 referencing the volume keep running and are neither attached nor detached, and the host side is
 mounted read-only, so a mirror never writes to the host tree. Its deadline is the duration of
