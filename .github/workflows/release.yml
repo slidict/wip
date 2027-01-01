@@ -258,11 +258,10 @@ jobs:
           # Only has to survive the handoff to the next job.
           retention-days: 1
 
-  # Split off the Windows job because release-drafter is not Windows-compatible: it builds the
-  # config path with node:path's join, so on a Windows runner it asks the GitHub API for
-  # `.github\release-drafter.yml` and gets a 404. There is no input that works around it --
-  # passing `.github/release-drafter.yml` is normalised to backslashes too, and then joined a
-  # second time. Running from Linux is the fix.
+  # Split off the Windows job because release-drafter was not Windows-compatible before v8.1.0:
+  # it built the config path with node:path's join, so on a Windows runner it asked the GitHub
+  # API for `.github\release-drafter.yml` and got a 404. v8.1.0 builds that path with forward
+  # slashes on every platform, but nothing here needs Windows, so these jobs stay on Linux.
   #
   # Only attaches build artifacts to the draft. Proposing the Scoop manifest update is a
   # separate job below, so that it can be retried on its own on a later run -- see that job's
