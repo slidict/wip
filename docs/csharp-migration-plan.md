@@ -403,7 +403,7 @@ merge a version bump to main
 
 Native AOT cannot cross-compile across operating systems, so **a Windows runner is mandatory** for the build — and only for the build. Being Windows-only, **the build matrix is a single job** (two, if arm64 ships).
 
-Publishing is a separate Linux job because **release-drafter does not run on Windows**: it builds its config path with `node:path`'s `join`, so a Windows runner asks the API for `.github\release-drafter.yml` and gets a 404. No input works around it — `.github/release-drafter.yml` is normalised to backslashes and then joined a second time — so the Windows job hands its artifacts to Linux and the release is published there.
+Publishing is a separate Linux job because **release-drafter did not run on Windows before v8.1.0**: it built its config path with `node:path`'s `join`, so a Windows runner asked the API for `.github\release-drafter.yml` and got a 404. v8.1.0 builds that path with forward slashes on every platform, but publishing does not need Windows, so the Windows job still hands its artifacts to Linux and the release is published there.
 
 ### 9.2 Changing the release trigger
 
